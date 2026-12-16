@@ -300,9 +300,9 @@ test("ten-file preview uses two sequential REST jobs and pins the returned files
   assert.equal(await page.innerText("#queryJobCount"), "2");
   assert.equal(await page.locator(".download-item").count(), 10);
   const script = await page.evaluate(() => copyableScript);
-  assert.ok(script.includes('"files": ['));
+  assert.ok(script.includes("downloads = ["));
   assert.ok(script.includes("/prod-9.fits"));
-  assert.ok(script.includes('"checksums": {'));
+  assert.ok(script.includes('"md5": "0123456789abcdef0123456789abcdef"'));
   assert.ok(script.includes("0123456789abcdef0123456789abcdef"));
   assert.ok(!script.includes("psf.fits"));
   assert.ok(!script.includes("dummy-browser-password"));
@@ -358,7 +358,9 @@ test("a Python full listing keeps every URL readable without another search", as
   const expected = ids.map(id => "https://euclidsoc.esac.esa.int/" + id + ".fits").join("\n");
   await submit(page);
   const script = await page.evaluate(() => copyableScript);
-  assert.equal(JSON.parse(script.match(/EMBEDDED_JOB = (\{[\s\S]*?\n\})/)[1]).files.join("\n"), expected);
+  const downloads = JSON.parse(script.match(/downloads = (\[[\s\S]*?\n\])/)[1]);
+  assert.equal(downloads.map(file => file.url).join("\n"), expected);
+  assert.equal(downloads.every(file => file.md5 === ""), true);
   assert.match(await page.innerText("#commandOutput"), /Use Copy Script or Save Script for the complete script/);
   assert.equal(requests.length, 1);
 });
@@ -389,13 +391,12 @@ test("offline Shell and Python exports each retain all 127,712 URLs without anot
   assert.equal(pythonDownload.suggestedFilename(), "eas_download.py");
   const pythonPath = await pythonDownload.path();
   const pythonScript = fs.readFileSync(pythonPath, "utf8");
-  assert.match(pythonScript, /"files": \[\s+"https:\/\/euclidsoc\.esac\.esa\.int\/vis-0\.fits"/);
-  assert.match(pythonScript, /"https:\/\/euclidsoc\.esac\.esa\.int\/vis-127711\.fits"/);
+  assert.match(pythonScript, /downloads = \[\s+\{\s+"url": "https:\/\/euclidsoc\.esac\.esa\.int\/vis-0\.fits"/);
+  assert.match(pythonScript, /"url": "https:\/\/euclidsoc\.esac\.esa\.int\/vis-127711\.fits"/);
   assert.doesNotMatch(pythonScript, /dummy-browser-password|\/REST\?/);
-  const embeddedJob = JSON.parse(pythonScript.match(/EMBEDDED_JOB = (\{[\s\S]*?\n\})/)[1]);
-  assert.ok(Array.isArray(embeddedJob.files));
-  assert.equal(embeddedJob.files.length, products.length);
-  assert.equal("files_gzip" in embeddedJob, false);
+  const downloads = JSON.parse(pythonScript.match(/downloads = (\[[\s\S]*?\n\])/)[1]);
+  assert.equal(downloads.length, products.length);
+  assert.equal("files_gzip" in downloads, false);
   const pythonCheck = spawnSync("python3", [pythonPath, "--list_only"], {
     encoding: "utf8", env: { PATH: process.env.PATH }, timeout: 25000, maxBuffer: 32 * 1024 * 1024,
   });

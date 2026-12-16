@@ -247,7 +247,9 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn("max_files: parseMaximumFiles(maximumFilesInput.value)", INDEX_HTML)
         self.assertIn("function buildPythonDownloadScript(job)", INDEX_HTML)
         self.assertIn("const placeholder = /^EMBEDDED_JOB = None$/m;", INDEX_HTML)
-        self.assertIn("const literal = `EMBEDDED_JOB = ${JSON.stringify(job, null, 2)}`;", INDEX_HTML)
+        self.assertIn("const { files, checksums = {}, ...metadata } = job;", INDEX_HTML)
+        self.assertIn("`downloads = ${JSON.stringify(downloads, null, 2)}`", INDEX_HTML)
+        self.assertIn('EMBEDDED_JOB["files"] = [download["url"] for download in downloads]', INDEX_HTML)
         self.assertIn("return scriptSource.replace(placeholder, () => literal);", INDEX_HTML)
 
     def test_selected_file_command_supports_python_shell_data_xml_and_both(self):

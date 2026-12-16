@@ -2276,7 +2276,18 @@
         if (!placeholder.test(scriptSource)) {
           throw new Error("download_eas_script.py no longer has an EMBEDDED_JOB placeholder.");
         }
-        const literal = `EMBEDDED_JOB = ${JSON.stringify(job, null, 2)}`;
+        const { files, checksums = {}, ...metadata } = job;
+        const downloads = (files || []).map((url) => ({
+          url,
+          md5: checksums[url] || "",
+        }));
+        const literal = [
+          `downloads = ${JSON.stringify(downloads, null, 2)}`,
+          `EMBEDDED_JOB = ${JSON.stringify(metadata, null, 2)}`,
+          "if downloads:",
+          '    EMBEDDED_JOB["files"] = [download["url"] for download in downloads]',
+          '    EMBEDDED_JOB["checksums"] = {download["url"]: download["md5"] for download in downloads if download["md5"]}',
+        ].join("\n");
         return scriptSource.replace(placeholder, () => literal);
       }
 
