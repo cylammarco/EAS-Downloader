@@ -988,6 +988,7 @@
                 step="1"
                 placeholder="No limit"
                 inputmode="numeric"
+                aria-describedby="fileLimitHint"
               />
             </div>
 
@@ -1049,8 +1050,7 @@
 
           <p class="hint">
             Leave query empty to match all files. Otherwise use field/operator/value expressions joined by
-            <code>&amp;</code>. For 1–25 files, the page finds matching IDs first and reads filenames from XML for
-            the first matching products. Larger limits trim the full file listing. Leave the maximum blank for all files.
+            <code>&amp;</code>. <span id="fileLimitHint"></span>
           </p>
 
           <div class="actions">
@@ -1574,6 +1574,20 @@
         return text ? parsePositiveInteger(text, "Maximum number of files") : 0;
       }
 
+      function updateFileLimitHint() {
+        const limit = maximumFilesInput.valueAsNumber;
+        const hint = document.getElementById("fileLimitHint");
+        if (!maximumFilesInput.validity.valid) {
+          hint.textContent = "Enter a positive whole number or leave the maximum blank.";
+        } else if (!maximumFilesInput.value) {
+          hint.textContent = `No file limit. EAS will list every matching file, which can take several minutes. Enter 1–${ID_LOOKUP_LIMIT} for a smaller XML preview.`;
+        } else if (limit <= ID_LOOKUP_LIMIT) {
+          hint.textContent = `Preview up to ${limit} files. The page finds matching IDs first, then reads filenames from XML for the selected products.`;
+        } else {
+          hint.textContent = `EAS will prepare the full file listing. The page will show up to ${limit} files.`;
+        }
+      }
+
       function parseProductIds(csvText, maximumFiles) {
         const ids = new Set();
         const selected = [];
@@ -1809,7 +1823,8 @@
           let text;
           if (!progress.xmlFallback) {
             try {
-              text = await run(buildDownloadableFileLookupUrl(dataProduct, query, project), "File listing");
+              const scope = maximumFiles ? `show up to ${maximumFiles} files` : "no file limit";
+              text = await run(buildDownloadableFileLookupUrl(dataProduct, query, project), `Full file listing (${scope})`);
             } catch (error) {
               // A timeout, transport failure or invalid job status must never launch another job.
               if (!(error instanceof EasJobError || error.status === 400) ||
@@ -2844,7 +2859,10 @@
       projectInput.addEventListener("change", () => {
         clearQueryResults();
       });
-      maximumFilesInput.addEventListener("input", clearQueryResults);
+      maximumFilesInput.addEventListener("input", () => {
+        updateFileLimitHint();
+        clearQueryResults();
+      });
       usernameInput.addEventListener("input", clearQueryResults);
       passwordInput.addEventListener("input", clearQueryResults);
       queryInput.addEventListener("input", clearQueryResults);
@@ -2855,8 +2873,32 @@
         togglePasswordBtn.textContent = show ? "Hide" : "Show";
       });
 
-      sortSelectOptions(dataProductTypeInput);
-      populateDataProductMenu();
+      function initializeQueryForm() {
+        // A link can prefill a search. Never accept credentials or submit a query from a URL.
+        const params = new URLSearchParams(window.location.hash.slice(1));
+        const select = (input) => {
+          const value = params.get(input.id);
+          if (value && Array.from(input.options).some((option) => option.value === value)) {
+            input.value = value;
+          }
+        };
+        select(projectInput);
+        sortSelectOptions(dataProductTypeInput);
+        select(dataProductTypeInput);
+        populateDataProductMenu();
+        select(dataProductInput);
+        updateDataProductDocLink();
+        if (params.has("query")) {
+          queryInput.value = params.get("query");
+        }
+        const maximum = params.get("maximumFiles");
+        if (/^[1-9]\d*$/.test(maximum) && Number.isSafeInteger(Number(maximum))) {
+          maximumFilesInput.value = maximum;
+        }
+        updateFileLimitHint();
+      }
+
+      initializeQueryForm();
       applyTheme("dark");
       updateCommandFormatControls();
       refreshQueryBuilder();
@@ -2997,7 +3039,7 @@
           renderDownloadResults(querySession);
           const elapsedSeconds = Math.max(1, Math.round((Date.now() - queryStartedAt) / 1000));
           updateStatus(
-            `Query complete in ${elapsedSeconds}s using ${jobCount} EAS job${jobCount === 1 ? "" : "s"}. ` +
+            `${progress.preview ? "XML preview" : "Full file listing"} complete in ${elapsedSeconds}s using ${jobCount} EAS job${jobCount === 1 ? "" : "s"}. ` +
               `${productCount} matching product${productCount === 1 ? "" : "s"}. Showing ${files.length} DSS file${files.length === 1 ? "" : "s"}.`
           );
         } catch (error) {

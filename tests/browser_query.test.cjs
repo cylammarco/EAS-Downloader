@@ -73,6 +73,27 @@ async function submit(page) {
   await page.waitForFunction(() => !document.querySelector("#submitBtn").disabled);
 }
 
+test("a preview link preselects the limit and filters without accepting credentials or running a job", async t => {
+  const { page, requests } = await openPage(t, () => ({ status: 500 }));
+  await page.goto("http://localhost/index.html#project=EUCLID&dataProductType=VIS&dataProduct=DpdVisCalibratedQuadFrame&query=Header.DataSetRelease%3DDR1_R1&maximumFiles=10" +
+    "&username=ignored&password=ignored&submit=1");
+  assert.equal(await page.inputValue("#project"), "EUCLID");
+  assert.equal(await page.inputValue("#dataProductType"), "VIS");
+  assert.equal(await page.inputValue("#dataProduct"), "DpdVisCalibratedQuadFrame");
+  assert.equal(await page.inputValue("#query"), "Header.DataSetRelease=DR1_R1");
+  assert.equal(await page.inputValue("#maximumFiles"), "10");
+  assert.equal(await page.inputValue("#username"), "");
+  assert.equal(await page.inputValue("#password"), "");
+  assert.match(await page.innerText("#fileLimitHint"), /Preview up to 10 files/);
+  await page.reload();
+  assert.equal(await page.inputValue("#maximumFiles"), "10");
+  await page.fill("#maximumFiles", "");
+  assert.match(await page.innerText("#fileLimitHint"), /No file limit/);
+  await page.fill("#maximumFiles", "26");
+  assert.match(await page.innerText("#fileLimitHint"), /full file listing/);
+  assert.equal(requests.length, 0);
+});
+
 test("ten-file preview uses two sequential REST jobs and pins the returned files", async t => {
   const replies = [
     { json: { status: "RUNNING", url: "/REST?job_id=1" } },
@@ -97,6 +118,7 @@ test("ten-file preview uses two sequential REST jobs and pins the returned files
   assert.equal(lookup.get("make_asy"), "True");
   assert.ok(requests[4].href.includes("=includes("));
   assert.equal(await page.innerText("#queryReturnedRows"), String(ids.length));
+  assert.match(await page.innerText("#statusText"), /XML preview complete/);
   assert.equal(await page.innerText("#queryJobCount"), "2");
   assert.equal(await page.locator(".download-item").count(), 10);
   const script = await page.evaluate(() => copyableScript);
@@ -130,6 +152,7 @@ test("unlimited query accepts CSV directly from a poll, with no row cap", async 
   await submit(page);
   assert.equal(requests.length, 2);
   assert.equal(await page.innerText("#queryDownloadableFiles"), String(ids.length));
+  assert.match(await page.innerText("#statusText"), /Full file listing complete/);
   assert.equal(await page.locator(".download-item").count(), 500);
   await page.click("#showMoreBtn");
   assert.equal(await page.locator(".download-item").count(), 1000);

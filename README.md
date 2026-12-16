@@ -11,6 +11,10 @@ of that type. Query expressions use `field operator value`, joined with `&`, for
 Header.DataSetRelease=DR1_R1
 ```
 
+The [ten-file VIS example](https://cylammarco.github.io/EAS-Downloader/#project=EUCLID&dataProductType=VIS&dataProduct=DpdVisCalibratedQuadFrame&query=Header.DataSetRelease%3DDR1_R1&maximumFiles=10)
+prefills the project, product type, product, query and maximum. The URL fragment contains only search parameters.
+Opening the link never submits a query. Do not include credentials in a link.
+
 The collapsible query builder supports `=`, `!=`, `>`, `>=`, `<`, `<=`, and `like`. It lists fields from the local
 `fields/` catalogue and falls back to common Header fields for products without a schema in Data Model 10.0.2. EAS can
 filter only on fields it indexes. Products without a DR1 documentation card link to the DR1 documentation index.
@@ -42,8 +46,7 @@ use one REST job for all matching products.
 The **Selected-file download script** panel can generate Python or shell commands for Data, XML, or Both. Data files
 start selected. For a 1–25 file preview or a manual subset, the Python script embeds the selected DSS URLs and any
 available MD5 checksums so a data download needs no further EAS query. For other full selections it embeds the
-query and optional file limit. XML
-downloads always cover all matching products, including when you choose **Both**.
+query and optional file limit. XML downloads always cover all matching products, including when you choose **Both**.
 
 The Python script is based on [`download_eas_script.py`](download_eas_script.py). It uses Basic authentication, verifies
 TLS by default, resumes partial `.part` files, checks available MD5 checksums, skips existing files, and reuses one
