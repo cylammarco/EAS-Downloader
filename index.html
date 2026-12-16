@@ -1057,7 +1057,9 @@
             <button id="submitBtn" class="primary-btn" type="submit">Run Query</button>
             <button id="resumeQueryBtn" class="primary-btn" type="submit" hidden>Resume Query</button>
             <button id="stopQueryBtn" class="ghost-btn" type="button" disabled>Stop Query</button>
+            <button id="saveQueryBtn" class="ghost-btn" type="button">Save Query Script</button>
           </div>
+          <p class="hint">Save Query Script creates a Python data downloader without contacting EAS. Run the script to sign in and search.</p>
         </form>
 
         <div class="status-box" aria-live="polite">
@@ -1129,8 +1131,8 @@
           <p id="commandDescription" class="hint">If you would like to download these selected files again, use the Python script below.</p>
           <pre id="commandOutput">Select files to generate a download command.</pre>
           <p class="hint">
-            All data files start selected. For small previews and manual selections the script uses the listed files
-            directly. For full selections it repeats the query. XML always covers all matching products. Set EAS_USERNAME first. The Python
+            All data files start selected. The script uses the selected DSS links directly, even for a full release.
+            XML always covers all matching products. Set EAS_USERNAME first. The Python
             script prompts for a password unless EAS_PASSWORD is already set; curl prompts for shell downloads. No
             credentials are embedded in the generated command. The Python script
             is <a href="./download_eas_script.py" download>download_eas_script.py</a> with your query filled in.
@@ -1199,6 +1201,7 @@
       const submitBtn = document.getElementById("submitBtn");
       const resumeQueryBtn = document.getElementById("resumeQueryBtn");
       const stopQueryBtn = document.getElementById("stopQueryBtn");
+      const saveQueryBtn = document.getElementById("saveQueryBtn");
       const commandFormatPythonBtn = document.getElementById("commandFormatPythonBtn");
       const commandFormatShellBtn = document.getElementById("commandFormatShellBtn");
       const commandDownloadDataBtn = document.getElementById("commandDownloadDataBtn");
@@ -1291,6 +1294,7 @@
           dataProductInput,
           maximumFilesInput,
           queryInput,
+          saveQueryBtn,
           togglePasswordBtn,
           builderFilterInput,
           builderFieldSelect,
@@ -1936,15 +1940,22 @@
           project: querySession.project,
           download: commandDownloadMode,
         };
-        if (commandDownloadMode !== "xml") {
-          if (querySession.deselected.size || (querySession.maxFiles && querySession.maxFiles <= ID_LOOKUP_LIMIT)) {
-            job.files = selectedFiles.map((file) => file.url);
-            const checksums = selectedFiles.filter((file) => file.md5);
-            if (checksums.length) {
-              job.checksums = Object.fromEntries(checksums.map((file) => [file.url, file.md5]));
+        if (commandFormat === "python" && commandDownloadMode !== "xml") {
+          // Reuse the completed listing. A release-wide REST search can take many minutes.
+          if (selectedFiles.length > RESULT_PAGE_SIZE && window.fflate?.gzipSync && scriptSource.includes("files_gzip")) {
+            const urls = selectedFiles.map((file) => file.url).join("\n");
+            const bytes = fflate.gzipSync(new TextEncoder().encode(urls), { level: 1, mtime: 0 });
+            let binary = "";
+            for (let i = 0; i < bytes.length; i += 32768) {
+              binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
             }
-          } else if (querySession.maxFiles) {
-            job.max_files = querySession.maxFiles;
+            job.files_gzip = btoa(binary);
+          } else {
+            job.files = selectedFiles.map((file) => file.url);
+          }
+          const checksums = selectedFiles.filter((file) => file.md5);
+          if (checksums.length) {
+            job.checksums = Object.fromEntries(checksums.map((file) => [file.url, file.md5]));
           }
         }
         return job;
@@ -1991,6 +2002,7 @@
       }
 
       function previewScript(script) {
+        script = script.replace(/"files_gzip": "[A-Za-z0-9+/=]+"/, '"files_gzip": "...compressed DSS links omitted from preview..."');
         const lines = script.split("\n");
         if (lines.length <= MAX_PREVIEW_LINES) {
           return script;
@@ -2043,6 +2055,31 @@
           : buildShellDownloadCommand(job, selectedFiles);
         commandOutput.textContent = previewScript(copyableScript);
         updateCommandFormatControls();
+      }
+
+      function saveQueryScript() {
+        if (!maximumFilesInput.reportValidity()) {
+          return;
+        }
+        try {
+          if (!scriptSource) {
+            throw new Error(scriptSourceError || "The Python template is still loading. Try again in a moment.");
+          }
+          const job = {
+            data_product: dataProductInput.value,
+            query: queryInput.value.trim(),
+            project: projectInput.value,
+            download: "data",
+            max_files: parseMaximumFiles(maximumFilesInput.value),
+          };
+          parseUserQueryConditions(job.query);
+          const script = buildPythonDownloadScript(job);
+          downloadBlob(new Blob([script], { type: "text/plain" }), "eas_query.py");
+          updateError("");
+          updateStatus("Saved eas_query.py without contacting EAS. Run python3 eas_query.py --username USER to search and download.");
+        } catch (error) {
+          updateError(error.message);
+        }
       }
 
       function saveSelectedDownloadScript() {
@@ -2976,6 +3013,7 @@
       downloadSelectedXmlBtn.addEventListener("click", downloadMatchingXmlFiles);
       copyScriptBtn.addEventListener("click", copySelectedDownloadScript);
       saveScriptBtn.addEventListener("click", saveSelectedDownloadScript);
+      saveQueryBtn.addEventListener("click", saveQueryScript);
 
       stopQueryBtn.addEventListener("click", () => {
         if (!activeQueryAbortController) {
@@ -3070,9 +3108,6 @@
             activeQueryAbortController = null;
           }
           queryInProgress = false;
-          if (querySession) {
-            updateDownloadSelection();
-          }
           setQueryInputsDisabled(false);
           submitBtn.disabled = false;
           stopQueryBtn.disabled = true;

@@ -233,12 +233,13 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertNotIn("buildObjectXmlExportUrl", INDEX_HTML)
         self.assertNotIn("for (const [index, product] of matchingProducts.entries())", INDEX_HTML)
 
-    def test_command_generation_uses_compact_job_or_explicit_file_list(self):
+    def test_script_can_save_a_query_or_pin_the_completed_file_list(self):
         self.assertIn("function buildScriptJob(selectedFiles)", INDEX_HTML)
         self.assertIn('download: commandDownloadMode,', INDEX_HTML)
-        self.assertIn("querySession.deselected.size || (querySession.maxFiles && querySession.maxFiles <= ID_LOOKUP_LIMIT)", INDEX_HTML)
+        self.assertIn("function saveQueryScript()", INDEX_HTML)
         self.assertIn("job.files = selectedFiles.map((file) => file.url);", INDEX_HTML)
-        self.assertIn("job.max_files = querySession.maxFiles;", INDEX_HTML)
+        self.assertIn("job.files_gzip = btoa(binary);", INDEX_HTML)
+        self.assertIn("max_files: parseMaximumFiles(maximumFilesInput.value)", INDEX_HTML)
         self.assertIn("function buildPythonDownloadScript(job)", INDEX_HTML)
         self.assertIn("const placeholder = /^EMBEDDED_JOB = None$/m;", INDEX_HTML)
         self.assertIn("const literal = `EMBEDDED_JOB = ${JSON.stringify(job, null, 2)}`;", INDEX_HTML)

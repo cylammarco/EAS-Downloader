@@ -16,6 +16,7 @@ import ast
 import base64
 import csv
 import getpass
+import gzip
 import hashlib
 import http.client
 import io
@@ -621,6 +622,9 @@ def main(argv=None, files=None, log=print):
     checksums = {}
     if files is None and EMBEDDED_JOB:
         files = EMBEDDED_JOB.get("files")
+        if files is None and "files_gzip" in EMBEDDED_JOB:
+            packed = base64.b64decode(EMBEDDED_JOB["files_gzip"])
+            files = gzip.decompress(packed).decode("utf-8").splitlines()
         checksums = EMBEDDED_JOB.get("checksums", {})
     if not args.data_product and (files is None or args.download in ("xml", "both")):
         raise SystemExit("--data_product is required.")

@@ -1,3 +1,5 @@
+import base64
+import gzip
 import hashlib
 import http.server
 import importlib.util
@@ -611,6 +613,16 @@ class CommandLineTest(FakeServerCase):
         self.assertEqual(self.server.state["submitted"], [])
         self.assertEqual(len(self.server.state["requests"]), 1)
         self.assertFalse((Path(self.tmp.name) / "EUC_B.fits").exists())
+
+    def test_compressed_bulk_listing_reuses_all_urls_without_repeating_the_query(self):
+        urls = [self.url(name) for name in FILES]
+        packed = base64.b64encode(gzip.compress("\n".join(urls).encode())).decode("ascii")
+        with patch.object(DOWNLOADER, "EMBEDDED_JOB", {"files_gzip": packed, "download": "data"}):
+            code = self.run_main("--data_output_dir", self.tmp.name)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.server.state["submitted"], [])
+        self.assertEqual(self.server.connections, 1)
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), sorted(FILES))
 
 
 class EmbeddedJobTest(unittest.TestCase):

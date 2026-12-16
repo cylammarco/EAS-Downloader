@@ -1,6 +1,8 @@
 // Offline checks for the real page. All proxy traffic is intercepted before leaving Chromium.
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const { gzipSync, gunzipSync } = require("node:zlib");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
 const { chromium } = require("playwright-core");
@@ -94,6 +96,21 @@ test("a preview link preselects the limit and filters without accepting credenti
   assert.equal(requests.length, 0);
 });
 
+test("saving a query script works without signing in or submitting any request", async t => {
+  const { page, requests } = await openPage(t, () => ({ status: 500 }));
+  await page.fill("#username", "");
+  await page.fill("#password", "");
+  const [download] = await Promise.all([page.waitForEvent("download"), page.click("#saveQueryBtn")]);
+  assert.equal(download.suggestedFilename(), "eas_query.py");
+  const source = fs.readFileSync(await download.path(), "utf8");
+  assert.ok(source.includes('"max_files": 10'));
+  assert.ok(source.includes('"download": "data"'));
+  assert.ok(source.includes('"query": "Header.DataSetRelease = DR1_R1"'));
+  assert.ok(source.includes('"data_product": "DpdVisCalibratedQuadFrame"'));
+  assert.ok(!source.includes("dummy-browser-password"));
+  assert.equal(requests.length, 0);
+});
+
 test("ten-file preview uses two sequential REST jobs and pins the returned files", async t => {
   const replies = [
     { json: { status: "RUNNING", url: "/REST?job_id=1" } },
@@ -153,10 +170,30 @@ test("unlimited query accepts CSV directly from a poll, with no row cap", async 
   assert.equal(requests.length, 2);
   assert.equal(await page.innerText("#queryDownloadableFiles"), String(ids.length));
   assert.match(await page.innerText("#statusText"), /Full file listing complete/);
+  // If the optional ZIP library did not load, the script still pins all DSS URLs.
+  assert.ok(await page.evaluate(() => copyableScript.includes("/prod-12056.fits")));
   assert.equal(await page.locator(".download-item").count(), 500);
   await page.click("#showMoreBtn");
   assert.equal(await page.locator(".download-item").count(), 1000);
   assert.equal(requests.length, 2);
+});
+
+test("a compressed full listing keeps all URLs without another search", async t => {
+  const { page, requests } = await openPage(t, () => ({ body: listing(ids) }), "");
+  const expected = ids.map(id => "https://euclidsoc.esac.esa.int/" + id + ".fits").join("\n");
+  const compressed = [...gzipSync(expected)];
+  await page.evaluate(({ expected, compressed }) => {
+    window.fflate = { gzipSync(bytes) {
+      if (new TextDecoder().decode(bytes) !== expected) throw new Error("unexpected URL list");
+      return new Uint8Array(compressed);
+    } };
+  }, { expected, compressed });
+  await submit(page);
+  const script = await page.evaluate(() => copyableScript);
+  const packed = script.match(/"files_gzip": "([^"]+)"/)[1];
+  assert.equal(gunzipSync(Buffer.from(packed, "base64")).toString(), expected);
+  assert.ok(!(await page.innerText("#commandOutput")).includes(packed));
+  assert.equal(requests.length, 1);
 });
 
 test("the largest preview fits one metadata request, larger limits keep one bulk request", async t => {

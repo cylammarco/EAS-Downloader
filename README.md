@@ -43,10 +43,17 @@ use one REST job for all matching products.
 
 ## Generated download commands
 
-The **Selected-file download script** panel can generate Python or shell commands for Data, XML, or Both. Data files
-start selected. For a 1–25 file preview or a manual subset, the Python script embeds the selected DSS URLs and any
-available MD5 checksums so a data download needs no further EAS query. For other full selections it embeds the
-query and optional file limit. XML downloads always cover all matching products, including when you choose **Both**.
+Use **Save Query Script** when you want to download data without first waiting for results in the browser. It
+saves `eas_query.py` with the product, project, query and optional file limit. Saving requires no credentials or EAS
+requests. Running `python3 eas_query.py --username USER` runs the search directly against EAS and downloads the files.
+EAS processing time still applies when you run it.
+
+After **Run Query**, use **Save Script** in the **Selected-file download script** panel to reuse the results.
+It can generate Python or shell commands for Data, XML, or Both. Data files start selected. The Python script
+embeds the selected DSS links and available MD5 checksums, so even a complete data selection skips any repeat
+search. Above 500 links the page compresses the list with gzip if the ZIP library is available. The script
+decodes it using Python's standard library. XML downloads always cover all matching products, including when
+you choose **Both**.
 
 The Python script is based on [`download_eas_script.py`](download_eas_script.py). It uses Basic authentication, verifies
 TLS by default, resumes partial `.part` files, checks available MD5 checksums, skips existing files, and reuses one
