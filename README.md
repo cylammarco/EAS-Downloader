@@ -1,57 +1,105 @@
 # EAS Downloader
 
-Single-page static web app [https://cylammarco.github.io/EAS-Downloader/](https://cylammarco.github.io/EAS-Downloader/)
+Single-page static web app: [cylammarco.github.io/EAS-Downloader](https://cylammarco.github.io/EAS-Downloader/)
 
-## What it does
+## Search and download
 
-- Lets users enter `username`, `password`, and an optional `query` (empty matches all products)
-- Uses a two-step Data Product selector:
-  - first level: type (`LE1`, `SIM`, `VIS`, `NIR`, `SIR`, `EXT`, `MER`, `PHZ`, `SPE`, `SHE`, `LE3`, `DQC`, `SOC`, `Missing`)
-  - second level: corresponding PascalCase Data Product names from documentation cards (or `Missing` entries when docs lack a name)
-- Uses a project dropdown with: `TEST`, `EUCLID`, `ALL`
-- Calls EAS through the configured Cloudflare Worker proxy before running queries
-- Requests at most the configured number of matching products from DbView
-- Converts REST-style query expressions (including `>=`, `<=`, and `!=`) to DbView's class-qualified field and operator parameters
-- Retrieves all matching file links with DbView's bulk `FITS` link export
-- Uses two EAS calls for a non-empty result: one product-list call and one file-link export
-- Enforces one five-minute deadline across both query calls
-- Stops at the server-selected product limit (default: 1000); it does not first retrieve every matching product
-- Shows returned-row count, downloadable-file count, project, and server-limit status
-- Renders each result as an actual DSS download URL: `https://euclidsoc.esac.esa.int/<FileName>`
-- Lets users select matching DSS files, then packages selected files in one zip
-- Generates Python or shell download commands for selected DSS files
+Choose an EAS project and data product, then enter an optional query. Leave **Query String** empty to match every product
+of that type. Query expressions use `field operator value`, joined with `&`, for example:
 
-## Large queries
+```text
+Header.DataSetRelease=DR1_R1
+```
 
-EAS can time out while assembling deeply nested REST field queries. **Run Query** instead uses two bounded DbView calls.
-First call returns matching rows plus product/object IDs, limited by `mainpref_numrows=Maximum Number of Files`. Second
-call uses DbView's `Exportselect=FITS` output to retrieve all associated DSS links at once. Search does not fetch one XML
-document per product and does not start or poll asynchronous REST jobs. One five-minute client deadline covers both
-calls; narrow filters or lower maximum when EAS cannot finish within it.
-Set **Maximum Number of Files** to control the server-side DbView row request; default: `1000`.
-Leave **Query String** empty to match all products of selected data-product class, akin to SQL `SELECT *`. The launcher
-adds EAS filter `Header.ProductId.LimitedString!=""`, required because EAS rejects an empty search statement.
+Supported operators: `=`, `!=`, `>`, `>=`, `<`, `<=`, and `like`. The query builder lists fields from the local
+`fields/` catalogue. It falls back to common Header fields for products without a schema in Data Model 10.0.2. EAS can
+filter only on fields it indexes.
 
-Result links are DSS file URLs. **Download Selected** fetches selected DSS files through the configured proxy and creates
-one zip. **Download Matching XML** fetches EAS `/XML` exports one at a time for every matching product and creates a
-separate XML zip. File selection affects data downloads only because bulk DbView output does not map files to products.
-The deployed proxy must allow `euclidsoc.esac.esa.int` and forward `Pragma: DSSGET` for DSS requests.
-It must also allow `eas-dps-cus-ops.esac.esa.int` for server-limited DbView and XML-export queries. **Stop Query**
-aborts browser requests. XML export does not submit background EAS jobs.
+Run Query submits an asynchronous EAS REST job. It first requests product IDs and data file names in CSV. If that listing
+fails for a reason other than authentication or cancellation, the page retries with one full metadata XML job. REST
+queries have no DbView 10,000-row limit. **Maximum Number of Files** optionally trims results in the browser after EAS
+returns them; blank means no limit. Results show 500 files at a time, with a button to reveal more.
+
+The page displays direct DSS links. Browser ZIP downloads support up to 25 selected data files or 2,000 matching XML
+products because ZIP creation uses browser memory. For larger downloads, use the generated Python script. XML requests
+use one REST job for all matching products.
+
+## Generated download commands
+
+The **Selected-file download script** panel can generate Python or shell commands for Data, XML, or Both. Data files
+remain selected by default. When all data files are selected, the Python script embeds the query and optional file limit;
+the script repeats the query when run. When only some files are selected, it embeds their DSS URLs explicitly. XML
+downloads always cover all matching products.
+
+The Python script is based on [`download_eas_script.py`](download_eas_script.py). It uses Basic authentication, verifies
+TLS by default, resumes partial `.part` files, checks available MD5 checksums, skips existing files, and reuses one
+connection per host while downloading a list. It uses one asynchronous REST job for a data-file listing or XML metadata.
+If the listing is unavailable, it falls back to full product metadata.
+
+Set `EAS_USERNAME` in your environment or provide `--username`. The Python script reads `EAS_PASSWORD` if set and
+otherwise prompts securely. Generated shell commands use curl's interactive password prompt. The CLI has no password
+argument or password-file option, so passwords stay out of shell history and process listings. The page never embeds
+credentials in generated commands.
+
+Examples:
+
+```bash
+# Print matching data URLs without downloading files; prompts for password if EAS_PASSWORD is unset.
+python3 download_eas_script.py --username USER \
+    --data_product DpdVisCalibratedQuadFrame \
+    --query "Header.DataSetRelease=DR1_R1" --download data --list_only
+
+# Download at most two data files.
+python3 download_eas_script.py --username USER \
+    --data_product DpdVisCalibratedQuadFrame \
+    --query "Header.DataSetRelease=DR1_R1" --download data --max_files 2
+
+# Download metadata XML only.
+python3 download_eas_script.py --username USER \
+    --data_product DpdVisCalibratedQuadFrame --download xml
+```
+
+CLI options:
+
+- `--project`: EAS project; default `EUCLID`.
+- `--download`: `xml`, `data`, or `both`; default `xml`.
+- `--xml_output_dir`, `--data_output_dir`: output directories; defaults `eas-xml` and `eas-data`.
+- `--max_files`: maximum number of data files; default no limit.
+- `--list_only`: run query and print URLs without downloading data files.
+- `--poll_interval`: initial asynchronous job poll interval in seconds; default `2`.
+- `--job_timeout`: job timeout in seconds; default `3600`.
+- `--insecure`: disable TLS verification for EAS and DSS connections.
+- `--dssget`: send legacy `Pragma: DSSGET` header to DSS if required by the server.
+
+## Query field catalogue
+
+`fields/<DataProduct>.json` contains queryable field paths and documentation from the public Euclid Data Model 10.0.2
+schema. Products without a matching schema use `fields/_header.json`. To regenerate the catalogue:
+
+```bash
+python3 tools/build_field_catalogue.py
+```
+
+The generator downloads public schema files over HTTP and caches them under `.cache/field-catalogue/`. No EAS account or
+credentials are used.
 
 ## Proxy Worker
 
-This repository includes [proxy-worker.js](proxy-worker.js) and [wrangler.jsonc](wrangler.jsonc). The Worker allows only
-the EAS REST hosts, `eas-dps-cus-ops.esac.esa.int`, and `euclidsoc.esac.esa.int`. Query flow uses its generic streaming
-proxy for two DbView requests; legacy XML batching remains available but is not used during search. Worker forwards
-`Pragma: DSSGET` only to the DSS host. It accepts browser origins from GitHub Pages plus `http://localhost`, `http://127.0.0.1`, and IPv6
-loopback for local development. Deploy it in the Cloudflare account that owns `eas-downloader-proxy.cylammarco.workers.dev`:
+Browser requests pass through the Cloudflare Worker at
+`https://eas-downloader-proxy.cylammarco.workers.dev` to avoid browser CORS restrictions. The Worker accepts the GitHub
+Pages origin and local HTTP origins (`localhost`, `127.0.0.1`, and `::1`). It forwards Basic authentication only to
+HTTPS targets on the EAS REST host, its numbered REST job hosts, or the DSS host. It strips `Set-Cookie` and
+`WWW-Authenticate` response headers.
+
+The repository's `proxy-worker.js` removes unused CUS XML chunk and legacy DSS header handling. Deploy the Worker for
+that cleanup to affect the hosted proxy:
 
 ```bash
 npx wrangler deploy
 ```
 
-If deployment uses another Worker URL, change `PROXY_ENDPOINT` in `index.html` to that URL.
+Deploy in the Cloudflare account that owns the configured Worker. The existing deployed Worker can still serve the new
+REST flow before this cleanup is deployed.
 
 For local use, serve this directory over HTTP; do not open `index.html` as a `file://` URL:
 
@@ -59,35 +107,30 @@ For local use, serve this directory over HTTP; do not open `index.html` as a `fi
 python3 -m http.server 8000
 ```
 
-Then open [http://localhost:8000](http://localhost:8000). Deploy the Worker after changing it; an already-deployed
-Worker keeps its previous host and origin allowlists.
+Then open [localhost:8000](http://localhost:8000). The field catalogue and Python script are loaded as local files by
+the page.
 
-After query results appear, every file is selected by default. The **Selected-file download command** panel has visible
-**Format** (Python or shell) and **Download** (Data, XML, or Both) controls. XML commands use all matching products'
-EAS `/XML` exports; data commands use selected DSS URLs with `Pragma: DSSGET`. Both require `EAS_USERNAME` and `EAS_PASSWORD`.
-The command updates whenever selection or either control changes.
-Use **Copy Script** to copy the generated Python script or shell command. Python output is a standalone script (no shell
-heredoc wrapper), and the script panel has a fixed maximum height with its own scrollbar. Stopping a query preserves any
-partial results and generated script already shown.
-
-The command-line Python tool selects output with `--download`:
+## Checks
 
 ```bash
-python3 download_eas_script.py --username USER --data_product DpdVisCalibratedQuadFrame --download xml
+python3 -m unittest discover -s tests
 ```
 
-Choose `xml` for metadata XML only, `data` for DSS data files only, or `both` for both. XML output defaults to
-`eas-xml`; data output defaults to `eas-data`. Override them with `--xml_output_dir DIRECTORY` and
-`--data_output_dir DIRECTORY`.
+Extract the inline page script and check syntax with the VS Code bundled Node executable if `node` is not on `PATH`:
+
+```bash
+python3 - <<'PY'
+import re
+from pathlib import Path
+
+page = Path("index.html").read_text()
+Path("/tmp/page_inline.js").write_text(re.findall(r"<script>\n(.*?)</script>", page, re.S)[0])
+PY
+/home/user/.vscode-server/bin/*/node --check /tmp/page_inline.js
+```
 
 ## Publish on GitHub Pages
 
-1. Create a new GitHub repository and upload this folder contents (`index.html`, `data-product-options.js`, and this `README.md`) to the repository root.
-2. In repository settings, open **Pages**.
-3. Set source to **Deploy from a branch**.
-4. Select branch `main` and folder `/ (root)`.
-5. Save. GitHub will publish the page URL.
-
-## Important note
-
-Direct browser calls to EAS are blocked by CORS. This page is implemented to call EAS through a backend proxy endpoint (for example a Cloudflare Worker URL).
+GitHub Pages serves the repository root. Keep `index.html`, `data-product-options.js`, `download_eas_script.py`, and the
+`fields/` directory at the root. The configured page URL is
+[cylammarco.github.io/EAS-Downloader](https://cylammarco.github.io/EAS-Downloader/).

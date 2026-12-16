@@ -1,445 +1,585 @@
-import ssl
-import socket
-import sys
-import os
-import argparse
-import base64
-import ast
-import csv
-import io
-import time
-import datetime
-import tarfile
+#!/usr/bin/env python3
+"""Query the Euclid EAS-DPS REST API, then download metadata XML and/or DSS data files.
 
+Follows the same access pattern as harvester: HTTP Basic authentication against the
+REST API and the DSS, an asynchronous REST job instead of the DbView web interface
+(so there is no 10000-row limit), and a single HTTPS connection kept open while a
+whole list of files is downloaded. Only one connection is open at any time.
+
+Username comes from --username or EAS_USERNAME. Password comes from EAS_PASSWORD
+or an interactive prompt. Passwords are not accepted as command-line arguments
+or read from files, keeping them out of shell history and process arguments.
+"""
+
+import argparse
+import ast
+import base64
+import csv
+import getpass
+import hashlib
+import http.client
+import io
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+import time
+import urllib.parse
 import xml.etree.ElementTree as etree
 
-try:
-    from httplib import HTTPSConnection
-    import httplib as httplib
-    import urllib as urllib
-except:
-    from http.client import HTTPSConnection
-    import http.client as httplib
-    import urllib.request as urllib
-
-try:
-    sslcontext = ssl._create_unverified_context()
-except:
-    sslcontext = None
-
-
-def check_content_length(rec):
-    if "Content-Length" in rec:
-        return True
-    elif "content-length" in rec:
-        return True
-    elif "Content-Length" in rec:
-        return True
-    return False
-
-
-def get_content_length(rec):
-    if "Content-Length" in rec:
-        return int(rec["Content-Length"])
-    elif "content-length" in rec:
-        return int(rec["content-length"])
-    elif "Content-Length" in rec:
-        return int(rec["Content-Length"])
-    return -1
-
-
-def getauthorization(username, password):
-    return "Basic {}".format(base64.b64encode("{}:{}".format(username, password).encode()).decode("ascii"))
-
-
-class HTTPSConnectionV3(HTTPSConnection):
-    def __init__(self, *args, **kwargs):
-        httplib.HTTPSConnection.__init__(self, *args, **kwargs)
-
-    def connect(self):
-        sock = socket.create_connection((self.host, self.port), self.timeout)
-        if self._tunnel_host:
-            self.sock = sock
-            self._tunnel()
-        ssl_version_list = [ssl.PROTOCOL_SSLv2, ssl.PROTOCOL_SSLv3, ssl.PROTOCOL_SSLv23, ssl.PROTOCOL_TLSv1]
-
-        for ssl_i in ssl_version_list:
-            try:
-                self.sock = ssl.wrap_socket(
-                    sock, self.key_file, self.cert_file, cert_reqs=ssl.CERT_NONE, ssl_version=ssl.PROTOCOL_SSLv3
-                )
-                break
-            except ssl.SSLError as e:
-                print("Failed:" + ssl._PROTOCOL_NAMES[ssl_i])
-
-
-#            self.sock = ssl.wrap_socket(sock, self.key_file, self.cert_file, cert_reqs=ssl.CERT_NONE, ssl_version=ssl.PROTOCOL_SSLv23)
-#            self.sock = ssl.wrap_socket(sock, self.key_file, self.cert_file, ssl_version=ssl.PROTOCOL_SSLv23)
-#            self.sock = ssl.wrap_socket(sock, self.key_file, self.cert_file, ssl_version=ssl.PROTOCOL_SSLv2)
-
-
-BASE_EAS_URL = "https://eas-dps-rest-ops.esac.esa.int/REST?class_name="
-BASE_DSS_URL = "https://euclidsoc.esac.esa.int/"
-BASE_DSS_HOST = "euclidsoc.esac.esa.int"
-BASE_DSS_PORT = 443
-buffer_size = 16 * 1024
+EAS_REST_URL = "https://eas-dps-rest-ops.esac.esa.int/REST"
+DSS_HOST = "euclidsoc.esac.esa.int"
+BASE_DSS_URL = "https://" + DSS_HOST + "/"
 PRODUCT_ID_FIELD = "Header.ProductId.LimitedString"
-MATCH_ALL_PRODUCT_FILTER = PRODUCT_ID_FIELD + '!=""'
+DATA_FILE_NAME_FIELD = "Data.DataStorage.DataContainer.FileName"
+# EAS rejects an empty search statement, so "match everything" needs a filter.
+MATCH_ALL_CONDITION = (PRODUCT_ID_FIELD + "!", '""')
+TRUSTED_HOST_RE = re.compile(
+    r"^(?:eas-dps-rest-ops(?:-node\d+)?|euclidsoc)\.esac\.esa\.int$", re.IGNORECASE
+)
+
+CHUNK_SIZE = 1024 * 1024
+MAX_ATTEMPTS = 3
+RETRY_DELAY = 2.0
+# The web page swaps this line for a JSON-encoded job so the script can run without arguments.
+EMBEDDED_JOB = None
+EMBEDDED_JOB_KEYS = ("data_product", "query", "project", "download", "max_files")
+# Range operators use the suffix form harvester sends (Data.TileIndex.ge=...); != stays literal.
+OPERATOR_SUFFIXES = {"=": "", "!=": "!", ">=": ".ge", ">": ".gt", "<=": ".le", "<": ".lt"}
+
+_LIKE_RE = re.compile(r"([\w.]+)\s+like\s+(\S+)", re.IGNORECASE)
+_CONDITION_RE = re.compile(r"^(.+?)(>=|<=|!=|=|>|<)(.*)$")
+_DECLARATION_RE = re.compile(r"<\?xml[^>]*\?>")
+XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>\n'
 
 
-def geturl(inpstring):
-    url = ""
-    jobstatus = ""
-    try:
-        retdic = ast.literal_eval(inpstring)
-        #       print(retdic)
-        if "url" in retdic:
-            url = retdic["url"]
-        if "status" in retdic:
-            jobstatus = retdic["status"]
-    #       print(url,jobstatus)
-    except:
-        print("Can not decode string: %s" % inpstring)
-        exit()
-    return url, jobstatus
+class EasError(Exception):
+    """Request to EAS or the DSS failed."""
 
 
-def checkasyjob(url, auth):
-    finished = False
-    while True:
-        time.sleep(1.0)
-        request = urllib.Request(url)
-        request.add_header("Authorization", auth)
-        easResponse = urllib.urlopen(request)
-        jobresponse = easResponse.read().decode()
-        url, jobstatus = geturl(jobresponse)
-        if jobstatus == "FINISHED":
-            finished = True
-            break
-        elif jobstatus == "ERROR":
-            break
-    return url, finished
+class EasAuthError(EasError):
+    """Credentials were refused; retrying would only risk a lockout."""
 
 
-def build_eas_query(base_url, product_type, product_query, project, fields=None, file_format=None):
-    query_parts = [base_url + product_type]
-    query_parts.append(product_query.strip("&") or MATCH_ALL_PRODUCT_FILTER)
-    query_parts.extend(["make_asy=True", "PROJECT=" + project])
-    if file_format:
-        query_parts.append("file_format=" + file_format)
-    if fields:
-        query_parts.append("fields=" + fields)
-    return "&".join(query_parts)
+# ── Query construction ───────────────────────────────────────────────────────
 
 
-def submit_async_query(product_query, auth):
-    print("Query submitted at %s" % datetime.datetime.now())
-    request = urllib.Request(product_query)
-    request.add_header("Authorization", auth)
-    easResponse = urllib.urlopen(request)
-    jobresponse = easResponse.read().decode()
-    url, jobstatus = geturl(jobresponse)
-    url, finished = checkasyjob(url, auth)
-    print("Job finished on server side at %s" % datetime.datetime.now())
-    if not finished:
-        raise RuntimeError("EAS async query failed")
-    return url
-
-
-def read_async_result(url, auth):
-    request = urllib.Request(url)
-    request.add_header("Authorization", auth)
-    return urllib.urlopen(request)
-
-
-def get_product_ids(base_url, product_type, product_query, project, username, password):
-    auth = getauthorization(username, password)
-    lookup_query = build_eas_query(
-        base_url,
-        product_type,
-        product_query,
-        project,
-        fields=PRODUCT_ID_FIELD,
-    )
-    result_url = submit_async_query(lookup_query, auth)
-    result_text = read_async_result(result_url, auth).read().decode()
-    rows = list(csv.reader(io.StringIO(result_text)))
-    if rows and rows[0] and "productid" in rows[0][0].lower():
-        rows = rows[1:]
-
-    product_ids = []
-    seen = set()
-    for row in rows:
-        if not row:
+def parse_query(query):
+    """Turn "field op value & ..." text into [(rest_key, value)] pairs."""
+    text = _LIKE_RE.sub(lambda m: "%s=like*%s" % (m.group(1), m.group(2).replace("%", "*")), query or "")
+    text = text.replace("&amp;", "&").strip().lstrip("?&")
+    pairs = []
+    for token in text.split("&"):
+        token = token.strip()
+        if not token:
             continue
-        product_id = row[0].strip()
-        if product_id and product_id not in seen:
-            product_ids.append(product_id)
-            seen.add(product_id)
-    return product_ids
+        match = _CONDITION_RE.match(token)
+        if not match:
+            raise ValueError("Invalid query token: %s. Use field/operator/value expressions separated by &." % token)
+        field, operator, value = match.group(1).strip(), match.group(2), match.group(3).strip()
+        if not field or not value:
+            raise ValueError("Invalid query token: %s. Fields and values cannot be empty." % token)
+        pairs.append((field + OPERATOR_SUFFIXES[operator], value))
+    return pairs
 
 
-def getMetadataXml(base_url, product_type, product_query, project, username, password):
-    metadata_query = build_eas_query(
-        base_url,
-        product_type,
-        product_query,
-        project,
-        file_format="TGZ",
+def _quote(text):
+    return urllib.parse.quote(str(text), safe="*,()!:/@~")
+
+
+def build_rest_url(product_type, query, project, fields=None, base_url=None):
+    pairs = [("class_name", product_type)]
+    pairs.extend(parse_query(query) or [MATCH_ALL_CONDITION])
+    pairs.extend([("PROJECT", project), ("make_asy", "True")])
+    if fields:
+        pairs.append(("fields", fields))
+    return (base_url or EAS_REST_URL) + "?" + "&".join("%s=%s" % (_quote(key), _quote(value)) for key, value in pairs)
+
+
+def build_listing_url(product_type, query, project, base_url=None):
+    """Lightweight job returning only product IDs and data file names as CSV."""
+    return build_rest_url(
+        product_type, query, project, fields="%s:%s" % (PRODUCT_ID_FIELD, DATA_FILE_NAME_FIELD), base_url=base_url
     )
-    auth = getauthorization(username, password)
-    result_url = submit_async_query(metadata_query, auth)
-    easResponse = read_async_result(result_url, auth)
-    timestamp = f"{datetime.datetime.now():%Y-%m-%dT%H:%M:%S.%f}"
-    output_tgz = product_type + timestamp + ".tgz"
-    with open(output_tgz, "wb") as f_out:
-        f_out.write(easResponse.read())
-    cip = 0
-    ret_p = []
-    if tarfile.is_tarfile(output_tgz):
-        tarxml = tarfile.open(output_tgz, "r:gz")
-        for i_file in tarxml.getmembers():
-            i_f = tarxml.extractfile(i_file)
-            if i_f:
-                i_f_content = i_f.read().decode()
-                if len(i_f_content.strip()) > 0:
-                    ret_p.append(i_f_content)
-                    cip = cip + 1
-    else:
-        errorfile = f"ERROR-{timestamp}"
-        os.rename(output_tgz, errorfile)
-        print(f"Error in executing query, see {errorfile}")
-        return [], None
-    print("Data products metadata retrieved at %s" % datetime.datetime.now())
-    #  print(productList)
-    # Workaround for the EAS response, when a list of products is provided
-    #  productList = productList.replace('<?xml version="1.0" encoding="UTF-8"?>', '<?xml version="1.0" encoding="UTF-8"?><dummyRoot>') + "</dummyRoot>"
-    #  root_elem = etree.fromstring(productList)
-    print("Found %d data products" % cip)
-    return ret_p, output_tgz
 
 
-def chunk_product_ids(product_ids, chunk_size):
-    for index in range(0, len(product_ids), chunk_size):
-        yield product_ids[index : index + chunk_size]
+def build_metadata_url(product_type, query, project, base_url=None):
+    """Full product XML for every match, in one job and without a row limit."""
+    return build_rest_url(product_type, query, project, base_url=base_url)
 
 
-def build_chunk_query(product_query, product_ids):
-    product_filter = "%s=includes(%s)" % (PRODUCT_ID_FIELD, ",".join(product_ids))
-    return "&".join(part for part in (product_query.strip("&"), product_filter) if part)
+def dss_url(file_name):
+    relative = str(file_name).strip().lstrip("/")
+    if not relative:
+        raise ValueError("EAS returned an empty data file name.")
+    return BASE_DSS_URL + urllib.parse.quote(relative, safe="/~")
 
 
-def downloadDssFile(base_url, fname, username=None, password=None, output_directory="."):
-    headers = {}
-    if username and password:
-        headers["Authorization"] = "Basic %s" % (
-            base64.b64encode(b"%s:%s" % (username.encode("utf-8"), password.encode("utf-8"))).decode("utf-8")
-        )
-    headers["pragma"] = "DSSGET"
-    os.makedirs(output_directory, exist_ok=True)
-    output_path = os.path.join(output_directory, os.path.basename(fname))
-    if sslcontext:
-        conn = HTTPSConnection(BASE_DSS_HOST, BASE_DSS_PORT, context=sslcontext)
-    else:
-        conn = HTTPSConnection(BASE_DSS_HOST, BASE_DSS_PORT)
-    conn.request("GET", "/" + fname, headers=headers)
-    response = conn.getresponse()
-    recvheader = {}
-    for k, v in dict(response.getheaders()).items():
-        recvheader[k.lower()] = v
-    #  response = requests.get(fileurl, auth=(username, password))
-    if response.status == 200:
+# ── Connection handling ──────────────────────────────────────────────────────
+
+
+class EasSession(object):
+    """Authenticated GET requests over one connection that is reused between requests.
+
+    Switching host closes the previous connection first, so at most one connection
+    to EAS/DSS exists at any time.
+    """
+
+    def __init__(self, username, password, verify_ssl=True, timeout=120, use_tls=True, host_check=None, sleep=None):
+        token = base64.b64encode(("%s:%s" % (username, password)).encode("utf-8")).decode("ascii")
+        self._authorization = "Basic " + token
+        self._context = ssl.create_default_context() if verify_ssl else ssl._create_unverified_context()
+        self._timeout = timeout
+        self._use_tls = use_tls
+        self._host_check = host_check or (lambda host: TRUSTED_HOST_RE.fullmatch(host) is not None)
+        self._sleep = sleep or (lambda seconds: time.sleep(seconds))
+        self._host = None
+        self._connection = None
+        self.connections_opened = 0
+
+    def close(self):
+        if self._connection is not None:
+            self._connection.close()
+        self._connection = None
+        self._host = None
+
+    def _connect(self, netloc):
+        if self._connection is None or self._host != netloc:
+            self.close()
+            if self._use_tls:
+                self._connection = http.client.HTTPSConnection(netloc, context=self._context, timeout=self._timeout)
+            else:
+                self._connection = http.client.HTTPConnection(netloc, timeout=self._timeout)
+            self._host = netloc
+            self.connections_opened += 1
+        return self._connection
+
+    def open(self, url, headers=None):
+        """Send a GET and return the response; the caller must read it completely."""
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
         try:
-            total_length = get_content_length(recvheader) if check_content_length(recvheader) else None
-            downloaded_length = 0
-            with open(output_path, "wb") as f:
-                data = response.read(buffer_size)
-                while data:
-                    downloaded_length += len(data)
-                    f.write(data)
-                    if total_length:
-                        done = min(50, int(50.0 * downloaded_length / total_length))
-                        sys.stdout.write("\r[%s%s]" % ("=" * done, " " * (50 - done)))
-                        sys.stdout.flush()
-                    data = response.read(buffer_size)
-            if total_length and downloaded_length < total_length:
-                sys.stdout.write("Wrong size for file %s - need %d, got %d\n" % (fname, total_length, downloaded_length))
-            sys.stdout.write("\n")
-        except Exception as e:
-            if os.path.isfile(output_path):
-                os.remove(output_path)
-            print("Can't write file %s - error %s" % (fname, str(e)))
-    elif response.status == 403:
-        sys.stdout.write("Wrong username or password supplied, exiting\n")
-        conn.close()
-        exit()
-    elif response.status == 404:
-        reason = ""
-        if hasattr(response, "reason"):
-            reason = response.reason
-        out_message = "File %s not found: %s\n" % (fname, reason)
-        sys.stdout.write(out_message)
-    else:
-        reason = ""
-        if hasattr(response, "reason"):
-            reason = response.reason
-        out_message = "File %s can not be downloaded: %s\n" % (fname, reason)
-        sys.stdout.write(out_message)
-    conn.close()
-    del conn
+            port = parts.port
+        except ValueError:
+            port = -1
+        invalid_tls_target = self._use_tls and (
+            parts.scheme != "https" or port not in (None, 443) or parts.username is not None or parts.password is not None
+        )
+        if invalid_tls_target or not self._host_check(host):
+            # Never send credentials to an unapproved host or nonstandard endpoint named by a response.
+            raise EasError("Refusing to send credentials to %s://%s" % (parts.scheme, host))
+        target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+        request_headers = {"Authorization": self._authorization, "Accept-Encoding": "identity"}
+        request_headers.update(headers or {})
 
-
-def saveMetaAndData(
-    products,
-    username=None,
-    password=None,
-    product_type="UNKNOWN",
-    xml_output_directory="eas-xml",
-    data_output_directory="eas-data",
-    download_xml=True,
-    download_data=False,
-):
-    if download_xml:
-        os.makedirs(xml_output_directory, exist_ok=True)
-    if download_data:
-        os.makedirs(data_output_directory, exist_ok=True)
-
-    count = 0
-    downloaded_files = set()
-    for p in products:
-        # findProductId = etree.XPath("//ProductId")
-        # findFiles = etree.XPath("//FileName")
-
-        root = etree.XML(p)
-        ptype_node = root.find(".//ProductType")
-        pid_node = root.find(".//ProductId")
-        if ptype_node:
-            ptype = ptype_node.text
-        else:
-            ptype = product_type
-        if hasattr(pid_node, "text") and pid_node.text:
-            pid = pid_node.text
-        else:
-            id_node = root.find(".//Id")
-            if id_node:
-                pid = id_node.text
-            else:
-                pid = str(count)
-        pfile = ptype[0].upper() + ptype[1:] + "__" + pid + ".xml"
-        if download_xml:
-            output_path = os.path.join(xml_output_directory, pfile)
-            print("Saving " + output_path)
-            with open(output_path, "w") as f:
-                f.write(p)
-
-        files = [f.text for f in root.findall(".//FileName") if f.text]
-        for f in files:
-            if not download_data or f in downloaded_files:
+        last_error = None
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            connection = self._connect(parts.netloc)
+            try:
+                connection.request("GET", target, headers=request_headers)
+                response = connection.getresponse()
+            except ssl.SSLCertVerificationError as error:
+                self.close()
+                raise EasError(
+                    "TLS certificate for %s could not be verified (%s). Install the CA bundle or rerun with --insecure."
+                    % (host, error.verify_message)
+                )
+            except (http.client.HTTPException, OSError) as error:
+                last_error = error
+                self.close()
+                if attempt > 1:
+                    self._sleep(RETRY_DELAY * (attempt - 1))
                 continue
-            downloaded_files.add(f)
-            output_path = os.path.join(data_output_directory, os.path.basename(f))
-            if os.path.isfile(output_path):
-                print("File %s already exists locally. Skipping its download" % (output_path))
+            if response.status in (401, 403):
+                detail = response.read(300).decode("utf-8", "replace").strip()
+                self.close()
+                raise EasAuthError("HTTP %d from %s: authorization refused. %s" % (response.status, host, detail))
+            if response.status >= 500 or response.status == 429:
+                response.read()
+                last_error = EasError("HTTP %d from %s" % (response.status, host))
+                self._sleep(RETRY_DELAY * attempt)
+                continue
+            return response
+        raise EasError("Request to %s failed after %d attempts: %s" % (host, MAX_ATTEMPTS, last_error))
+
+    def read_text(self, url):
+        response = self.open(url)
+        body = response.read().decode("utf-8", "replace")
+        if response.status != 200:
+            raise EasError("HTTP %d from %s: %s" % (response.status, url.split("?", 1)[0], body[:300].strip()))
+        return body
+
+
+# ── Asynchronous REST jobs ───────────────────────────────────────────────────
+
+
+def parse_job(text):
+    stripped = text.lstrip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        payload = json.loads(stripped)
+    except ValueError:
+        try:
+            payload = ast.literal_eval(stripped)
+        except (ValueError, SyntaxError):
+            return None
+    return payload if isinstance(payload, dict) and "status" in payload else None
+
+
+def run_rest_job(session, url, poll_interval=2.0, max_interval=15.0, timeout=3600, log=print, sleep=None):
+    """Submit an async job, poll with backoff, and return the finished result text."""
+    sleep = sleep or (lambda seconds: time.sleep(seconds))
+    text = session.read_text(url)
+    job = parse_job(text)
+    if job is None:
+        return text
+
+    started = time.time()
+    interval = poll_interval
+    missing_job_retries = 0
+    polls = 0
+    while True:
+        status = str(job.get("status", ""))
+        if status == "FINISHED":
+            return session.read_text(job["url"])
+        if status == "ERROR":
+            detail = {key: value for key, value in job.items() if key not in ("status", "url")}
+            if "No such job_id" in str(detail) and missing_job_retries < 3:
+                missing_job_retries += 1
             else:
-                print("Start retrieving of " + f + " at " + str(datetime.datetime.now()) + " :")
-                downloadDssFile(BASE_DSS_URL, f, username, password, data_output_directory)
-                print("Finished retrieving of " + f + " at " + str(datetime.datetime.now()))
-        count = count + 1
+                raise EasError("EAS job failed: %s" % (detail or "no details returned"))
+        if "url" not in job:
+            raise EasError("EAS job response has no polling URL: %s" % text[:200])
+        if time.time() - started > timeout:
+            raise EasError("EAS job still %s after %d s. Narrow the query or raise --job_timeout." % (status, timeout))
+
+        sleep(interval)
+        interval = min(interval * 1.5, max_interval)
+        polls += 1
+        log("  job %s (poll %d)" % (status.lower() or "pending", polls))
+        text = session.read_text(job["url"])
+        next_job = parse_job(text)
+        if next_job is None:
+            return text
+        job = next_job
 
 
-if __name__ == "__main__":
+# ── Result parsing ───────────────────────────────────────────────────────────
 
-    FIELD_ID = ["52926", "53401", "53402", "53403", "53876", "53877", "53878", "54348", "54349"]
 
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--username", help="Cosmos or EAS username", required=True)
-    parser.add_argument(
-        "--password",
-        help="user password",
-    )
-    parser.add_argument("--project", help="EAS project to query", default="EUCLID")
-    parser.add_argument("--data_product", help="Data product type name, e.g. DpdMerFinalCatalog", required=True)
+def parse_file_listing(csv_text):
+    """Parse the ProductId,FileName CSV from a fields= job into unique file entries."""
+    rows = list(csv.reader(io.StringIO(csv_text)))
+    if not rows:
+        return []
+    header = [cell.strip().lower() for cell in rows[0]]
+    has_header = any("filename" in cell or "productid" in cell or "limitedstring" in cell for cell in header)
+    if has_header:
+        name_index = next((i for i, cell in enumerate(header) if "filename" in cell), 1)
+        id_index = next((i for i, cell in enumerate(header) if "productid" in cell or "limitedstring" in cell), 0)
+        rows = rows[1:]
+    else:
+        name_index, id_index = 1, 0
+    files, seen = [], set()
+    for row in rows:
+        if len(row) <= name_index or not row[name_index].strip():
+            continue
+        name = row[name_index].strip()
+        if name not in seen:
+            seen.add(name)
+            files.append({"product_id": row[id_index].strip() if len(row) > id_index else "", "name": name})
+    return files
+
+
+def _local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def split_product_documents(text):
+    """Split concatenated EAS product XML into one document string per product (no declaration)."""
+    documents = []
+    for segment in _DECLARATION_RE.split(text):
+        segment = segment.strip()
+        if not segment:
+            continue
+        try:
+            wrapper = etree.fromstring("<document>" + segment + "</document>")
+        except etree.ParseError as error:
+            raise EasError("Could not parse EAS XML response: %s" % error)
+        if len(wrapper) == 1:
+            documents.append(segment)
+        else:
+            documents.extend(etree.tostring(child, encoding="unicode") for child in wrapper)
+    return documents
+
+
+def describe_product(document):
+    """Return product type, product ID and file entries (name, md5) for one product XML."""
+    root = etree.fromstring(document)
+    product_type = product_id = None
+    files = []
+    for element in root.iter():
+        name = _local(element.tag)
+        text = (element.text or "").strip()
+        if name == "ProductType" and text and not product_type:
+            product_type = text
+        elif name == "ProductId" and not product_id:
+            product_id = text or " ".join(t.strip() for t in element.itertext() if t.strip()).split(" ")[0]
+        for child in element:
+            if _local(child.tag) == "FileName" and (child.text or "").strip():
+                files.append(
+                    {
+                        "name": child.text.strip(),
+                        "md5": element.attrib.get("checksumValue"),
+                        "method": element.attrib.get("checksumMethod", "MD5"),
+                    }
+                )
+    return {"product_type": product_type, "product_id": product_id, "files": files}
+
+
+def _safe_name(text):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", text) or "unnamed"
+
+
+def save_xml_products(documents, directory, product_type="UNKNOWN", log=print):
+    """Write one XML file per product; returns the descriptions of the saved products."""
+    os.makedirs(directory, exist_ok=True)
+    used, products = set(), []
+    for index, document in enumerate(documents):
+        info = describe_product(document)
+        kind = info["product_type"] or product_type
+        file_name = "%s__%s.xml" % (kind[0].upper() + kind[1:], _safe_name(info["product_id"] or str(index)))
+        while file_name in used:
+            file_name = "%s-%d.xml" % (file_name[:-4], index)
+        used.add(file_name)
+        with open(os.path.join(directory, file_name), "w", encoding="utf-8") as output:
+            output.write(XML_DECLARATION + document)
+        products.append(info)
+    log("Saved %d XML file(s) to %s" % (len(products), directory))
+    return products
+
+
+# ── File download ────────────────────────────────────────────────────────────
+
+
+def _md5_of(path):
+    digest = hashlib.md5()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(CHUNK_SIZE), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def download_file(session, url, directory, expected_md5=None, dssget=False):
+    """Download one file, resuming a .part file; returns downloaded/skipped/missing/checksum."""
+    final_path = os.path.join(directory, os.path.basename(urllib.parse.unquote(urllib.parse.urlsplit(url).path)))
+    part_path = final_path + ".part"
+    if os.path.isfile(final_path):
+        return "skipped"
+    os.makedirs(directory, exist_ok=True)
+
+    for restart in range(2):
+        resume = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+        headers = {"Range": "bytes=%d-" % resume} if resume else {}
+        if dssget:
+            headers["Pragma"] = "DSSGET"
+        response = session.open(url, headers)
+        if response.status == 416 and resume and restart == 0:
+            response.read()
+            os.remove(part_path)
+            continue
+        if response.status == 404:
+            response.read()
+            return "missing"
+        if response.status not in (200, 206):
+            body = response.read(300).decode("utf-8", "replace").strip()
+            session.close()
+            raise EasError("HTTP %d for %s: %s" % (response.status, url, body))
+        if resume and response.status != 206:
+            resume = 0
+        expected_length = response.getheader("Content-Length")
+        written = 0
+        try:
+            with open(part_path, "ab" if resume else "wb") as output:
+                for chunk in iter(lambda: response.read(CHUNK_SIZE), b""):
+                    output.write(chunk)
+                    written += len(chunk)
+        except (http.client.HTTPException, OSError):
+            session.close()
+            raise EasError("Connection dropped while downloading %s" % url)
+        if expected_length is not None and written != int(expected_length):
+            session.close()
+            raise EasError("Incomplete download of %s: %d of %s bytes" % (url, written, expected_length))
+        os.replace(part_path, final_path)
+        if expected_md5 and _md5_of(final_path) != expected_md5:
+            return "checksum"
+        return "downloaded"
+    return "failed"
+
+
+def download_files(session, entries, directory, dssget=False, log=print, sleep=None):
+    """Download every entry over one sustained connection; entries are {"url", "md5"}."""
+    sleep = sleep or (lambda seconds: time.sleep(seconds))
+    counts = {"downloaded": 0, "skipped": 0, "missing": 0, "checksum": 0, "failed": 0}
+    total = len(entries)
+    for index, entry in enumerate(entries, start=1):
+        status = "failed"
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                status = download_file(session, entry["url"], directory, entry.get("md5"), dssget)
+                break
+            except EasAuthError:
+                raise
+            except EasError as error:
+                log("  attempt %d/%d failed: %s" % (attempt, MAX_ATTEMPTS, error))
+                sleep(RETRY_DELAY * attempt)
+        counts[status] += 1
+        log("[%d/%d] %s %s" % (index, total, status, entry["url"].rsplit("/", 1)[-1]))
+    return counts
+
+
+# ── Command line ─────────────────────────────────────────────────────────────
+
+
+def resolve_credentials(args):
+    username = args.username or os.environ.get("EAS_USERNAME")
+    password = os.environ.get("EAS_PASSWORD")
+    if not username:
+        raise SystemExit("Provide --username or set EAS_USERNAME.")
+    if not password:
+        password = getpass.getpass("Type password for %s: " % username)
+    return username, password
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--username", help="Cosmos or EAS username (default: $EAS_USERNAME)")
+    parser.add_argument("--project", default="EUCLID", help="EAS project to query")
+    parser.add_argument("--data_product", help="Data product type name, e.g. DpdMerFinalCatalog")
     parser.add_argument(
         "--query",
         default="",
-        help="Optional product query string. Leave empty to match all products, e.g. \n"
-        "Header.ProductId.ObjectId=like*EUC_MER_PPO-TILE*_SC3-PLAN-2-PPO-*-SDC-IT-RUN0-0-final_catalog-0",
+        help="Optional product query, e.g. 'Header.DataSetRelease=DR1_R1'. Empty matches all products.",
     )
-    parser.add_argument(
-        "--query_chunk_size",
-        type=int,
-        default=100,
-        help="Number of matching product IDs per EAS metadata request (default: 100)",
+    parser.add_argument("--download", choices=("xml", "data", "both"), default="xml", help="What to retrieve (default: xml)")
+    parser.add_argument("--xml_output_dir", default="eas-xml", help="Directory for XML output (default: eas-xml)")
+    parser.add_argument("--data_output_dir", default="eas-data", help="Directory for DSS data output (default: eas-data)")
+    parser.add_argument("--max_files", type=int, default=0, help="Stop after this many data files (default: no limit)")
+    parser.add_argument("--list_only", action="store_true", help="Run the query and print the file list without downloading")
+    parser.add_argument("--poll_interval", type=float, default=2.0, help="Initial job poll interval in seconds (default: 2)")
+    parser.add_argument("--job_timeout", type=int, default=3600, help="Give up on an EAS job after this many seconds")
+    parser.add_argument("--insecure", action="store_true", help="Skip TLS certificate verification")
+    parser.add_argument("--dssget", action="store_true", help="Send the legacy 'Pragma: DSSGET' header to the DSS")
+    if EMBEDDED_JOB:
+        parser.set_defaults(**{key: EMBEDDED_JOB[key] for key in EMBEDDED_JOB_KEYS if key in EMBEDDED_JOB})
+    return parser
+
+
+def collect_files(session, args, log):
+    """Run the REST query and return (data file entries, found product count)."""
+    want_xml = args.download in ("xml", "both")
+    if not want_xml:
+        log("Querying EAS for data file names (one async job)...")
+        try:
+            text = run_rest_job(
+                session,
+                build_listing_url(args.data_product, args.query, args.project),
+                args.poll_interval,
+                timeout=args.job_timeout,
+                log=log,
+            )
+            if text.lstrip().startswith(("<", "{")):
+                raise EasError("the listing job returned XML or job status instead of file names")
+            files = parse_file_listing(text)
+            product_ids = set(item["product_id"] for item in files if item["product_id"])
+            return [{"url": dss_url(item["name"]), "md5": None} for item in files], len(product_ids) or len(files)
+        except EasAuthError:
+            raise
+        except EasError as error:
+            log("File-name lookup failed (%s); falling back to full metadata XML." % error)
+
+    log("Querying EAS for product metadata (one async job)...")
+    text = run_rest_job(
+        session,
+        build_metadata_url(args.data_product, args.query, args.project),
+        args.poll_interval,
+        timeout=args.job_timeout,
+        log=log,
     )
-    parser.add_argument(
-        "--download",
-        choices=("xml", "data", "both"),
-        default="xml",
-        help="Output type: xml metadata only, DSS data only, or both (default: xml)",
-    )
-    parser.add_argument(
-        "--xml_output_dir",
-        default="eas-xml",
-        help="Directory for XML output (default: eas-xml)",
-    )
-    parser.add_argument(
-        "--data_output_dir",
-        default="eas-data",
-        help="Directory for DSS data output (default: eas-data)",
-    )
+    documents = split_product_documents(text)
+    if want_xml:
+        products = save_xml_products(documents, args.xml_output_dir, args.data_product, log)
+    else:
+        products = [describe_product(document) for document in documents]
+    seen, entries = set(), []
+    for product in products:
+        for item in product["files"]:
+            url = dss_url(item["name"])
+            if url not in seen:
+                seen.add(url)
+                entries.append({"url": url, "md5": item["md5"] if item["method"].upper() == "MD5" else None})
+    return entries, len(products)
 
-    args = parser.parse_args()
 
-    username = args.username
-    password = args.password
+def main(argv=None, files=None, log=print):
+    """Run the tool. `files` is an optional explicit list of DSS URLs that skips the data lookup."""
+    args = build_parser().parse_args(argv)
+    if files is None and EMBEDDED_JOB:
+        files = EMBEDDED_JOB.get("files")
+    if not args.data_product and (files is None or args.download in ("xml", "both")):
+        raise SystemExit("--data_product is required.")
+    username, password = resolve_credentials(args)
+    session = EasSession(username, password, verify_ssl=not args.insecure)
+    want_xml = args.download in ("xml", "both")
+    want_data = args.download in ("data", "both")
 
-    if password and os.path.isfile(password):
-        with open(password) as f:
-            password = f.read().replace("\n", "").strip()
-
-    if username and not password:
-        import getpass
-
-        password = getpass.getpass("Type password for %s: " % username)
-
-    if args.query_chunk_size < 1:
-        parser.error("--query_chunk_size must be a whole number greater than zero")
-
-    product_ids = get_product_ids(BASE_EAS_URL, args.data_product, args.query, args.project, username, password)
-    if not product_ids:
-        print("No data products found")
-        sys.exit(0)
-
-    product_id_chunks = list(chunk_product_ids(product_ids, args.query_chunk_size))
-    print(
-        "Retrieving %d data products in %d chunk(s) of up to %d product IDs"
-        % (len(product_ids), len(product_id_chunks), args.query_chunk_size)
-    )
-
-    products = []
-    for chunk_index, product_id_chunk in enumerate(product_id_chunks, start=1):
-        print(
-            "Retrieving chunk %d/%d (%d product IDs)"
-            % (chunk_index, len(product_id_chunks), len(product_id_chunk))
+    try:
+        if files is None:
+            entries, product_count = collect_files(session, args, log)
+            log("Found %d product(s) and %d data file(s)" % (product_count, len(entries)))
+        else:
+            entries = [{"url": url, "md5": None} for url in files]
+            if want_xml:
+                documents = split_product_documents(
+                    run_rest_job(
+                        session,
+                        build_metadata_url(args.data_product, args.query, args.project),
+                        args.poll_interval,
+                        timeout=args.job_timeout,
+                        log=log,
+                    )
+                )
+                save_xml_products(documents, args.xml_output_dir, args.data_product, log)
+        if args.max_files > 0:
+            entries = entries[: args.max_files]
+        if args.list_only:
+            for entry in entries:
+                print(entry["url"])
+            return 0
+        if not want_data:
+            return 0
+        if not entries:
+            log("No data files to download.")
+            return 0
+        log("Downloading %d file(s) over one connection to %s" % (len(entries), DSS_HOST))
+        counts = download_files(session, entries, args.data_output_dir, dssget=args.dssget, log=log)
+        log(
+            "Done: %(downloaded)d downloaded, %(skipped)d already present, %(missing)d not found, "
+            "%(checksum)d checksum mismatch, %(failed)d failed" % counts
         )
-        chunk_query = build_chunk_query(args.query, product_id_chunk)
-        chunk_products, _ = getMetadataXml(
-            BASE_EAS_URL,
-            args.data_product,
-            chunk_query,
-            args.project,
-            username,
-            password,
-        )
-        products.extend(chunk_products)
+        return 1 if counts["failed"] or counts["checksum"] else 0
+    except EasAuthError as error:
+        print("Authentication failed: %s" % error, file=sys.stderr)
+        return 2
+    except (EasError, ValueError, socket.timeout) as error:
+        print("Error: %s" % error, file=sys.stderr)
+        return 1
+    finally:
+        session.close()
 
-    saveMetaAndData(
-        products,
-        username,
-        password,
-        args.data_product,
-        args.xml_output_dir,
-        args.data_output_dir,
-        download_xml=args.download in ("xml", "both"),
-        download_data=args.download in ("data", "both"),
-    )
+
+if __name__ == "__main__":
+    sys.exit(main())

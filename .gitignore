@@ -8,3 +8,6 @@
 # Python test artifacts
 __pycache__/
 *.py[cod]
+
+# Field catalogue download cache
+.cache/

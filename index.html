@@ -568,7 +568,7 @@
       }
 
       .frame {
-        width: min(1176px, calc(100% - 2.4rem));
+        width: min(var(--content-width, 1176px), calc(100% - 2.4rem));
         flex: 1;
         margin: 0 auto;
         padding: 3.5rem 0 2.7rem;
@@ -751,6 +751,93 @@
         filter: brightness(0) invert(1);
       }
 
+      .card {
+        position: relative;
+      }
+
+      .width-handle {
+        position: absolute;
+        right: 6px;
+        bottom: 6px;
+        display: none;
+        width: 22px;
+        height: 22px;
+        padding: 0;
+        border: 0;
+        border-radius: 4px;
+        background: linear-gradient(
+          135deg,
+          transparent 0 46%,
+          var(--ink-soft) 46% 54%,
+          transparent 54% 66%,
+          var(--ink-soft) 66% 74%,
+          transparent 74%
+        );
+        cursor: ew-resize;
+        opacity: 0.7;
+        touch-action: none;
+      }
+
+      .width-handle:hover,
+      .width-handle:focus-visible,
+      body.is-resizing .width-handle {
+        opacity: 1;
+      }
+
+      body.is-resizing {
+        cursor: ew-resize;
+        user-select: none;
+      }
+
+      @media (min-width: 1216px) {
+        .width-handle {
+          display: block;
+        }
+      }
+
+      .query-builder {
+        grid-column: 1 / -1;
+        border: 1px solid var(--line-subtle);
+        border-radius: 12px;
+        background: var(--surface-raised);
+      }
+
+      .query-builder > summary {
+        padding: 0.7rem 0.9rem;
+        cursor: pointer;
+        font-weight: 700;
+      }
+
+      .query-builder-body {
+        display: grid;
+        gap: 0.8rem;
+        padding: 0 0.9rem 0.9rem;
+      }
+
+      .builder-row {
+        display: grid;
+        grid-template-columns: minmax(8rem, 0.8fr) minmax(0, 2fr) auto;
+        gap: 0.7rem;
+        align-items: end;
+      }
+
+      .builder-field-doc {
+        min-height: 2.6em;
+        margin: 0.2rem 0 0;
+      }
+
+      @media (max-width: 760px) {
+        .builder-row {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .command-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+      }
+
       @media (max-width: 980px) {
         .frame {
           padding-top: 2.8rem;
@@ -893,21 +980,20 @@
             </div>
 
             <div class="field">
-              <label for="dataProduct">Data Product Name (PascalCase)</label>
+              <label for="dataProduct">Data Product Name</label>
               <select id="dataProduct" name="dataProduct" required></select>
             </div>
 
             <div class="field">
-              <label for="maximumFiles">Maximum Number of Files</label>
+              <label for="maximumFiles">Maximum Number of Files (optional)</label>
               <input
                 id="maximumFiles"
                 name="maximumFiles"
                 type="number"
                 min="1"
                 step="1"
-                value="1000"
+                placeholder="No limit"
                 inputmode="numeric"
-                required
               />
             </div>
 
@@ -923,15 +1009,54 @@
               <textarea
                 id="query"
                 name="query"
-                placeholder="Leave empty to match all files, or enter, e.g., Header.DataSetRelease=DR1_R3"
+                placeholder="Leave empty to match all files, or enter, e.g., Header.DataSetRelease=DR1_R1"
               ></textarea>
             </div>
+
+            <details id="queryBuilder" class="query-builder">
+              <summary>Query builder</summary>
+              <div class="query-builder-body">
+                <p id="builderStatus" class="hint">Select a data product to list its queryable fields.</p>
+                <div class="field">
+                  <label for="builderFilter">Find a field</label>
+                  <input id="builderFilter" type="search" autocomplete="off" placeholder="e.g. DataSetRelease, Published, ProdSDC" />
+                </div>
+                <div class="field">
+                  <label for="builderField">Field</label>
+                  <select id="builderField" size="8"></select>
+                  <p id="builderFieldDoc" class="hint builder-field-doc"></p>
+                </div>
+                <div class="builder-row">
+                  <div class="field">
+                    <label for="builderOperator">Operator</label>
+                    <select id="builderOperator">
+                      <option value="=">=</option>
+                      <option value="!=">!=</option>
+                      <option value="&gt;">&gt;</option>
+                      <option value="&gt;=">&gt;=</option>
+                      <option value="&lt;">&lt;</option>
+                      <option value="&lt;=">&lt;=</option>
+                      <option value="like">like (* wildcard)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="builderValue">Value</label>
+                    <input id="builderValue" type="text" autocomplete="off" />
+                  </div>
+                  <button id="builderAddBtn" class="ghost-btn" type="button" disabled>Add to query</button>
+                </div>
+                <p class="hint">
+                  Each condition is appended to Query String, joined by <code>&amp;</code>. Fields come from data model
+                  10.0.2; EAS can only filter on fields it indexes.
+                </p>
+              </div>
+            </details>
           </div>
 
           <p class="hint">
             Leave query empty to match all files. Otherwise use field/operator/value expressions joined by
-            <code>&amp;</code>. EAS returns at most Maximum Number of Files matching products, then one optimized DbView
-            export retrieves all file links. Entire query stops after five minutes. Default maximum: 1000.
+            <code>&amp;</code>. One asynchronous EAS REST job returns every matching file link, with no row limit.
+            Maximum Number of Files only trims the list afterwards.
           </p>
 
           <div class="actions">
@@ -950,7 +1075,7 @@
           <p id="downloadSummary" class="download-summary"></p>
           <div class="query-summary" aria-label="Query summary">
             <div class="query-summary-item">
-              <span class="query-summary-label">Returned rows</span>
+              <span class="query-summary-label">Matching products</span>
               <strong id="queryReturnedRows">0</strong>
             </div>
             <div class="query-summary-item">
@@ -962,8 +1087,8 @@
               <strong id="queryProject">—</strong>
             </div>
             <div class="query-summary-item">
-              <span class="query-summary-label">Server limit</span>
-              <strong id="queryLimitStatus">Not reached</strong>
+              <span class="query-summary-label">EAS jobs</span>
+              <strong id="queryJobCount">0</strong>
             </div>
           </div>
           <div class="actions">
@@ -973,17 +1098,23 @@
             <button id="downloadSelectedXmlBtn" class="ghost-btn" type="button" disabled>Download Matching XML</button>
           </div>
           <div id="downloadList" class="download-list"></div>
+          <div class="actions">
+            <button id="showMoreBtn" class="ghost-btn" type="button" hidden>Show more files</button>
+          </div>
           <p class="hint">
-            Links point to DSS data files. Open one link directly, or use selected download to retrieve files through
-            this page's proxy and package them as a zip. XML actions cover every matching product because optimized
-            DbView file-link exports do not expose file-to-product associations.
+            Links point to DSS data files. Browser downloads are packaged as a zip in memory, so they are meant for a
+            few files; for large selections use the generated script below, which keeps one connection open for the
+            whole list. XML actions always cover every matching product.
           </p>
         </section>
 
         <div class="command">
           <div class="command-header">
             <strong>Selected-file download script</strong>
-            <button id="copyScriptBtn" class="ghost-btn" type="button" disabled>Copy Script</button>
+            <div class="command-actions">
+              <button id="copyScriptBtn" class="ghost-btn" type="button" disabled>Copy Script</button>
+              <button id="saveScriptBtn" class="ghost-btn" type="button" disabled>Save Script</button>
+            </div>
           </div>
           <div class="command-format" role="group" aria-label="Selected file command format">
             <span class="command-format-label">Format</span>
@@ -1002,12 +1133,25 @@
           </div>
           <p id="commandDescription" class="hint">If you would like to download these selected files again, use the Python script below.</p>
           <pre id="commandOutput">Select files to generate a download command.</pre>
-          <p class="hint">All data files start selected. Data selection does not change matching-product XML output. Command updates when selection or mode changes. Set EAS_USERNAME and EAS_PASSWORD in your terminal first.</p>
+          <p class="hint">
+            All data files start selected; when all are selected the script repeats your query itself instead of listing
+            every file. Data selection does not change matching-product XML output. Set EAS_USERNAME first. The Python
+            script prompts for a password unless EAS_PASSWORD is already set; curl prompts for shell downloads. No
+            credentials are embedded in the generated command. The Python script
+            is <a href="./download_eas_script.py" download>download_eas_script.py</a> with your query filled in.
+          </p>
         </div>
 
         <p class="footnote">
           This page calls EAS through the fixed proxy endpoint https://eas-downloader-proxy.cylammarco.workers.dev to avoid browser CORS restrictions.
         </p>
+        <button
+          id="widthHandle"
+          class="width-handle"
+          type="button"
+          aria-label="Resize page width. Drag, or use the left and right arrow keys. Double-click to reset."
+          title="Drag to resize width; double-click to reset"
+        ></button>
       </section>
     </main>
 
@@ -1016,7 +1160,7 @@
         <nav class="footer-links" aria-label="Reference links">
           <a href="https://eas-dps-cus-ops.esac.esa.int/" target="_blank" rel="noopener noreferrer">Euclid DB-View Web Server</a>
           <a href="http://st-dm.pages.euclid-sgs.uk/ST_DataModel/10.0.2/" target="_blank" rel="noopener noreferrer">Data Model 10.0.2</a>
-          <a href="http://st-dm.pages.euclid-sgs.uk/data-product-doc/dm10/" target="_blank" rel="noopener noreferrer">Data Product Description Document</a>
+          <a href="http://st-dm.pages.euclid-sgs.uk/data-product-doc/dmdr1/" target="_blank" rel="noopener noreferrer">Data Product Description Document</a>
           <span class="github-star-control">
             <a class="github-button" href="https://github.com/cylammarco/EAS-Downloader" data-icon="octicon-star-fill" data-show-count="true" aria-label="Star cylammarco/EAS-Downloader on GitHub">Star</a>
           </span>
@@ -1030,23 +1174,27 @@
     <script>
       const EAS_REST_ORIGIN = "https://eas-dps-rest-ops.esac.esa.int";
       const EAS_REST_BASE_URL = `${EAS_REST_ORIGIN}/REST`;
-      const DB_VIEW_ORIGIN = "https://eas-dps-cus-ops.esac.esa.int";
-      const DB_VIEW_URL = `${DB_VIEW_ORIGIN}/DbView`;
       const DSS_ORIGIN = "https://euclidsoc.esac.esa.int";
       const EAS_REST_CANONICAL_HOST = "eas-dps-rest-ops.esac.esa.int";
       const EAS_REST_NODE_HOST_RE = /^eas-dps-rest-ops-node\d+\.esac\.esa\.int$/i;
-      const DOC_CARD_BASE_URL = "http://st-dm.pages.euclid-sgs.uk/data-product-doc/dm10/";
+      const DOC_CARD_BASE_URL = "http://st-dm.pages.euclid-sgs.uk/data-product-doc/dmdr1/";
       const DATA_PRODUCT_OPTIONS = window.DATA_PRODUCT_OPTIONS || {};
       const PROXY_ENDPOINT = "https://eas-downloader-proxy.cylammarco.workers.dev";
-      const POLL_INTERVAL_MS = 1000;
-      const MAX_POLL_ATTEMPTS = 3000;
-      const POLL_TIMEOUT_SECONDS = Math.floor((POLL_INTERVAL_MS * MAX_POLL_ATTEMPTS) / 1000);
-      const DEFAULT_MAXIMUM_FILES = 1000;
-      const QUERY_TIMEOUT_MS = 5 * 60 * 1000;
+      const SCRIPT_URL = "./download_eas_script.py";
+      const FIELD_CATALOGUE_URL = "./fields/";
+      const POLL_INTERVAL_MS = 2000;
+      const MAX_POLL_INTERVAL_MS = 15000;
+      const JOB_TIMEOUT_MS = 30 * 60 * 1000;
+      const RESULT_PAGE_SIZE = 500;
+      const BROWSER_ZIP_FILE_LIMIT = 25;
+      const BROWSER_XML_PRODUCT_LIMIT = 2000;
+      const MIN_CONTENT_WIDTH = 640;
+      const WIDTH_KEY_STEP = 40;
       const PRODUCT_ID_FIELD = "Header.ProductId.LimitedString";
       const DATA_FILE_NAME_FIELD = "Data.DataStorage.DataContainer.FileName";
       const MATCH_ALL_PRODUCT_ID_FILTER_KEY = `${PRODUCT_ID_FIELD}!`;
       const MATCH_ALL_PRODUCT_ID_FILTER_VALUE = '""';
+      const OPERATOR_SUFFIXES = { "=": "", "!=": "!", ">=": ".ge", ">": ".gt", "<=": ".le", "<": ".lt" };
       const ALPHABETICAL_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 
       const form = document.getElementById("easForm");
@@ -1065,7 +1213,7 @@
       const queryReturnedRows = document.getElementById("queryReturnedRows");
       const queryDownloadableFiles = document.getElementById("queryDownloadableFiles");
       const queryProject = document.getElementById("queryProject");
-      const queryLimitStatus = document.getElementById("queryLimitStatus");
+      const queryJobCount = document.getElementById("queryJobCount");
       const selectAllBtn = document.getElementById("selectAllBtn");
       const clearSelectionBtn = document.getElementById("clearSelectionBtn");
       const downloadSelectedBtn = document.getElementById("downloadSelectedBtn");
@@ -1086,6 +1234,17 @@
       const dataProductDocLink = document.getElementById("dataProductDocLink");
       const queryInput = document.getElementById("query");
       const maximumFilesInput = document.getElementById("maximumFiles");
+      const saveScriptBtn = document.getElementById("saveScriptBtn");
+      const showMoreBtn = document.getElementById("showMoreBtn");
+      const widthHandle = document.getElementById("widthHandle");
+      const builderDetails = document.getElementById("queryBuilder");
+      const builderStatus = document.getElementById("builderStatus");
+      const builderFilterInput = document.getElementById("builderFilter");
+      const builderFieldSelect = document.getElementById("builderField");
+      const builderFieldDoc = document.getElementById("builderFieldDoc");
+      const builderOperatorSelect = document.getElementById("builderOperator");
+      const builderValueInput = document.getElementById("builderValue");
+      const builderAddBtn = document.getElementById("builderAddBtn");
 
       let querySession = null;
       let downloadInProgress = false;
@@ -1094,6 +1253,11 @@
       let commandFormat = "python";
       let commandDownloadMode = "data";
       let copyableScript = "";
+      let scriptSource = "";
+      let scriptSourceError = "";
+      let builderFields = [];
+      let builderRequestId = 0;
+      const fieldCache = new Map();
 
       function applyTheme(theme) {
         const normalizedTheme = theme === "light" ? "light" : "dark";
@@ -1333,6 +1497,7 @@
 
       function parseUserQueryConditions(rawQuery) {
         const normalizedQuery = String(rawQuery || "")
+          .replace(/([\w.]+)\s+like\s+(\S+)/gi, (_match, field, pattern) => `${field}=like*${pattern.replace(/%/g, "*")}`)
           .replace(/&(?:#x20|#32|nbsp);/gi, " ")
           .replace(/&amp;/gi, "&")
           .trim()
@@ -1369,16 +1534,7 @@
 
       function appendOptionalUserQuery(searchParams, rawQuery) {
         parseUserQueryConditions(rawQuery).forEach(({ field, operator, value }) => {
-          const restOperatorSuffix = operator === "=" ? "" : operator.charAt(0);
-          searchParams.append(`${field}${restOperatorSuffix}`, value);
-        });
-      }
-
-      function appendDbViewUserQuery(searchParams, dataProduct, rawQuery) {
-        parseUserQueryConditions(rawQuery).forEach(({ field, operator, value }) => {
-          const qualifiedField = field.startsWith(`${dataProduct}.`) ? field : `${dataProduct}.${field}`;
-          searchParams.append(qualifiedField, value);
-          searchParams.append(`${qualifiedField}.op`, operator);
+          searchParams.append(`${field}${OPERATOR_SUFFIXES[operator]}`, value);
         });
       }
 
@@ -1418,53 +1574,13 @@
         });
       }
 
-      function buildDbViewRequestUrl(dataProduct, rawQuery, project, maximumFiles) {
-        const targetUrl = new URL(DB_VIEW_URL);
-        appendDbViewUserQuery(targetUrl.searchParams, dataProduct, rawQuery);
-        targetUrl.searchParams.set("project", project);
-        targetUrl.searchParams.set("mainpref_numrows", String(maximumFiles));
-        targetUrl.searchParams.set("mainpref_fcontext_project_only", "yes");
-        targetUrl.searchParams.set("class_str", dataProduct);
-        targetUrl.searchParams.set("mode", "table_res");
-        targetUrl.searchParams.set("Exportselect", "NoDownload");
-        targetUrl.searchParams.set(
-          "tree_state",
-          [
-            dataProduct,
-            `${dataProduct}.Header#GenericHeader`,
-            `${dataProduct}.Header.ProductId#ObjectId`,
-          ].join(",")
-        );
-        return targetUrl.toString();
-      }
-
-      function buildDbViewFileExportUrl(dataProduct, rawQuery, project, maximumFiles) {
-        const targetUrl = new URL(buildDbViewRequestUrl(dataProduct, rawQuery, project, maximumFiles));
-        targetUrl.searchParams.set("Exportselect", "FITS");
-        targetUrl.searchParams.delete("tree_state");
-        return targetUrl.toString();
-      }
-
-      function buildObjectFileLookupUrl(dataProduct, objectId, project) {
-        if (!objectId) {
-          throw new Error("Cannot look up an empty EAS object ID.");
-        }
-        return buildDownloadableFileLookupUrl(dataProduct, `object_id=${objectId}`, project);
-      }
-
-      function buildObjectXmlExportUrl(dataProduct, objectId, project) {
-        if (!objectId) {
-          throw new Error("Cannot export an empty EAS object ID.");
-        }
-        const targetUrl = new URL(`${DB_VIEW_ORIGIN}/XML`);
-        targetUrl.searchParams.set("class_str", dataProduct);
-        targetUrl.searchParams.set("object_id", objectId);
-        targetUrl.searchParams.set("project", project);
-        return targetUrl.toString();
+      function buildMetadataRequestUrl(dataProduct, rawQuery, project) {
+        return buildEasRequestUrl(dataProduct, rawQuery, project, { fileFormat: null });
       }
 
       function parseMaximumFiles(value) {
-        return parsePositiveInteger(value, "Maximum number of files");
+        const text = String(value ?? "").trim();
+        return text ? parsePositiveInteger(text, "Maximum number of files") : 0;
       }
 
       function parsePositiveInteger(value, label) {
@@ -1570,98 +1686,51 @@
         }, []);
       }
 
-      function extractDbViewObjectIds(htmlText) {
-        const seen = new Set();
-        const objectIds = [];
-        const matches = String(htmlText || "").matchAll(/object_id=([0-9A-F]+)/gi);
-
-        for (const match of matches) {
-          const objectId = match[1];
-          if (!seen.has(objectId)) {
-            seen.add(objectId);
-            objectIds.push(objectId);
-          }
-        }
-        return objectIds;
+      function describeProductElement(element) {
+        const firstText = (name) => element.getElementsByTagNameNS("*", name)[0]?.textContent.trim() || "";
+        const files = Array.from(element.getElementsByTagNameNS("*", "FileName"), (node) => node.textContent.trim()).filter(Boolean);
+        return {
+          productId: firstText("ProductId"),
+          xml: new XMLSerializer().serializeToString(element),
+          files,
+        };
       }
 
-      function extractDbViewProducts(htmlText) {
-        const fallbackProducts = extractDbViewObjectIds(htmlText).map((objectId) => ({
-          objectId,
-          productId: objectId,
-        }));
-        if (typeof DOMParser === "undefined") {
-          return fallbackProducts;
-        }
-
-        const documentNode = new DOMParser().parseFromString(String(htmlText || ""), "text/html");
-        const table = documentNode.getElementById("dbview_table");
-        if (!table) {
-          return fallbackProducts;
-        }
-
-        const headers = Array.from(table.querySelectorAll("thead th"), (header) => header.textContent.trim());
-        const objectIdColumn = headers.findIndex((header) => header.toLowerCase() === "object_id");
-        const productIdColumn = headers.findIndex((header) => /Header\.ProductId\.LimitedString$/i.test(header));
-        if (objectIdColumn < 0) {
-          return fallbackProducts;
-        }
-
-        const seen = new Set();
+      function parseProductDocuments(text) {
         const products = [];
-        table.querySelectorAll("tbody tr").forEach((row) => {
-          const cells = row.querySelectorAll("td");
-          const objectLink = cells[objectIdColumn]?.querySelector('a[href*="object_id="]');
-          const objectId = objectLink?.getAttribute("href")?.match(/[?&]object_id=([0-9A-F]+)/i)?.[1] || "";
-          if (!objectId || seen.has(objectId)) {
+        String(text || "").split(/<\?xml[^>]*\?>/).forEach((segment) => {
+          const trimmed = segment.trim();
+          if (!trimmed) {
             return;
           }
-          const productId = productIdColumn >= 0
-            ? String(cells[productIdColumn]?.textContent || "").trim()
-            : "";
-          seen.add(objectId);
-          products.push({ objectId, productId: productId || objectId });
+          const parsed = new DOMParser().parseFromString(`<document>${trimmed}</document>`, "application/xml");
+          if (parsed.getElementsByTagName("parsererror").length) {
+            throw new Error("Could not parse the XML returned by EAS.");
+          }
+          Array.from(parsed.documentElement.children).forEach((element) => {
+            products.push(describeProductElement(element));
+          });
         });
-        return products.length ? products : fallbackProducts;
+        return products;
       }
 
-      function extractDbViewFileLinks(fileListText) {
+      function filesFromProducts(products) {
         const seen = new Set();
-        return String(fileListText || "").split(/\r?\n/).reduce((files, line) => {
-          const rawUrl = line.trim();
-          if (!rawUrl) {
-            return files;
-          }
-
-          try {
-            new URL(rawUrl);
-          } catch (_invalidUrlError) {
-            throw new Error("Optimized DbView export returned an unexpected response instead of absolute DSS links.");
-          }
-          const url = buildDssDownloadUrl(rawUrl);
-          if (seen.has(url)) {
-            return files;
-          }
-          seen.add(url);
-          const pathName = new URL(url).pathname.split("/").pop() || "download";
-          let fileName = pathName;
-          try {
-            fileName = decodeURIComponent(pathName);
-          } catch (_decodeError) {
-            // Keep encoded path component when server returned invalid percent escapes.
-          }
-          files.push({ objectId: "", productId: "", fileName, url });
+        return products.reduce((files, product) => {
+          product.files.forEach((fileName) => {
+            const url = buildDssDownloadUrl(fileName);
+            if (!seen.has(url)) {
+              seen.add(url);
+              files.push({ productId: product.productId, fileName: fileName.split("/").pop(), url });
+            }
+          });
           return files;
         }, []);
       }
 
-      function extractDbViewReturnedRowCount(htmlText) {
-        const match = String(htmlText || "").match(/Shown:\s*([\d,]+)\s+rows?/i);
-        if (!match) {
-          return null;
-        }
-        const count = Number(match[1].replace(/,/g, ""));
-        return Number.isSafeInteger(count) ? count : null;
+      function countDistinctProducts(files) {
+        const ids = new Set(files.map((file) => file.productId).filter(Boolean));
+        return ids.size || files.length;
       }
 
       function clearQueryResults() {
@@ -1675,7 +1744,8 @@
         queryReturnedRows.textContent = "0";
         queryDownloadableFiles.textContent = "0";
         queryProject.textContent = "—";
-        queryLimitStatus.textContent = "Not reached";
+        queryJobCount.textContent = "0";
+        showMoreBtn.hidden = true;
         downloadSelectedBtn.disabled = true;
         downloadSelectedBtn.textContent = "Download Selected";
         downloadSelectedXmlBtn.disabled = true;
@@ -1683,6 +1753,7 @@
         updateCommandFormatControls();
         copyableScript = "";
         copyScriptBtn.disabled = true;
+        saveScriptBtn.disabled = true;
         commandOutput.textContent = "Select files to generate a download command.";
       }
 
@@ -1690,10 +1761,7 @@
         if (!querySession) {
           return [];
         }
-
-        return Array.from(downloadList.querySelectorAll('input[type="checkbox"]:checked'))
-          .map((checkbox) => querySession.files[Number(checkbox.value)])
-          .filter(Boolean);
+        return querySession.files.filter((_file, index) => !querySession.deselected.has(index));
       }
 
       function updateCommandFormatControls() {
@@ -1725,98 +1793,97 @@
           ? `If you would like to download ${downloadDescription} again, use the Python script below.`
           : `If you would like to download ${downloadDescription} again, use the shell command below.`;
         copyScriptBtn.disabled = !copyableScript || downloadInProgress || queryInProgress;
+        saveScriptBtn.disabled = copyScriptBtn.disabled;
       }
 
-      function getMatchingXmlProducts() {
-        return Array.isArray(querySession?.products) ? querySession.products : [];
+      const MAX_PREVIEW_LINES = 600;
+
+      function getMatchingProductCount() {
+        return querySession ? querySession.productCount : 0;
       }
 
-      function buildCommandDownloadEntries(selectedFiles) {
-        const entries = [];
-        const usedDataNames = new Set();
-        const usedXmlNames = new Set();
-
-        if (commandDownloadMode === "data" || commandDownloadMode === "both") {
-          selectedFiles.forEach((file, index) => {
-            entries.push({
-              url: file.url,
-              output: `data/${makeUniqueZipEntryName(file.fileName, index, usedDataNames)}`,
-              dssget: true,
-            });
-          });
-        }
-
-        if (commandDownloadMode === "xml" || commandDownloadMode === "both") {
-          getMatchingXmlProducts().forEach((product, index) => {
-            entries.push({
-              url: buildObjectXmlExportUrl(querySession.dataProduct, product.objectId, querySession.project),
-              output: `xml/${makeUniqueZipEntryName(`${product.productId || product.objectId}.xml`, index, usedXmlNames)}`,
-              dssget: false,
-            });
-          });
-        }
-
-        return entries;
-      }
-
-      function buildPythonDownloadScript(downloads) {
-        const downloadsLiteral = JSON.stringify(
-          downloads.map((download) => ({
-            ...download,
-            dssget: download.dssget ? 1 : 0,
-          })),
-          null,
-          2
-        );
-        return [
-          "#!/usr/bin/env python3",
-          "# Run after exporting EAS_USERNAME and EAS_PASSWORD.",
-          "import base64",
-          "import os",
-          "from pathlib import Path",
-          "from urllib.request import Request, urlopen",
-          "",
-          'username = os.environ["EAS_USERNAME"]',
-          'password = os.environ["EAS_PASSWORD"]',
-          'authorization = "Basic " + base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")',
-          `downloads = ${downloadsLiteral}`,
-          'output_dir = Path("eas-downloads")',
-          "",
-          "for download in downloads:",
-          '    output_path = output_dir / download["output"]',
-          "    output_path.parent.mkdir(parents=True, exist_ok=True)",
-          '    headers = {"Authorization": authorization}',
-          '    if download["dssget"]:',
-          '        headers["Pragma"] = "DSSGET"',
-          '    request = Request(download["url"], headers=headers)',
-          "    with urlopen(request) as response, output_path.open(\"wb\") as output:",
-          "        output.write(response.read())",
-          "    print(f\"Downloaded {output_path}\")",
-        ].join("\n");
-      }
-
-      function buildShellDownloadCommand(downloads) {
-        const directories = Array.from(new Set(downloads.map((download) => download.output.split("/", 1)[0])));
-        const commands = downloads.map((download) => {
-          const curlLines = [
-            "curl --fail --location \\",
-            '  --user "$EAS_USERNAME:$EAS_PASSWORD" \\',
-          ];
-          if (download.dssget) {
-            curlLines.push('  --header "Pragma: DSSGET" \\');
+      function buildScriptJob(selectedFiles) {
+        const job = {
+          data_product: querySession.dataProduct,
+          query: querySession.query,
+          project: querySession.project,
+          download: commandDownloadMode,
+        };
+        if (commandDownloadMode !== "xml") {
+          if (querySession.deselected.size) {
+            job.files = selectedFiles.map((file) => file.url);
+          } else if (querySession.maxFiles) {
+            job.max_files = querySession.maxFiles;
           }
-          curlLines.push(`  --output ${shellQuote(download.output)} \\`);
-          curlLines.push(`  ${shellQuote(download.url)}`);
-          return curlLines.join("\n");
-        });
-        return [
-          "# To download these selected items again, run this command after exporting EAS_USERNAME and EAS_PASSWORD.",
+        }
+        return job;
+      }
+
+      function buildPythonDownloadScript(job) {
+        const placeholder = /^EMBEDDED_JOB = None$/m;
+        if (!placeholder.test(scriptSource)) {
+          throw new Error("download_eas_script.py no longer has an EMBEDDED_JOB placeholder.");
+        }
+        const literal = `EMBEDDED_JOB = ${JSON.stringify(job, null, 2)}`;
+        return scriptSource.replace(placeholder, () => literal);
+      }
+
+      function buildShellDownloadCommand(job, selectedFiles) {
+        const lines = [
+          "# Set EAS_USERNAME; curl prompts for your password.",
           ': "${EAS_USERNAME:?Set EAS_USERNAME first}"',
-          ': "${EAS_PASSWORD:?Set EAS_PASSWORD first}"',
-          `mkdir -p ${directories.map((directory) => shellQuote(`eas-downloads/${directory}`)).join(" ")}`,
-          "cd eas-downloads",
-          ...commands,
-        ].join("\n");
+        ];
+        if (commandDownloadMode !== "xml") {
+          lines.push(
+            "# One curl run reuses a single connection for the whole list.",
+            "mkdir -p eas-data && cd eas-data",
+            'curl --fail --location --retry 3 --user "$EAS_USERNAME" --config - <<\'EOF\'',
+            "remote-name-all",
+            ...selectedFiles.map((file) => `url = "${file.url}"`),
+            "EOF",
+            "cd .."
+          );
+        }
+        if (commandDownloadMode !== "data") {
+          lines.push(
+            "# XML comes from one REST job; download_eas_script.py runs it (save it from this page).",
+            [
+              "python3 download_eas_script.py",
+              `--data_product ${shellQuote(job.data_product)}`,
+              `--query ${shellQuote(job.query)}`,
+              `--project ${shellQuote(job.project)}`,
+              "--download xml",
+            ].join(" ")
+          );
+        }
+        return lines.join("\n");
+      }
+
+      function previewScript(script) {
+        const lines = script.split("\n");
+        if (lines.length <= MAX_PREVIEW_LINES) {
+          return script;
+        }
+        const hidden = lines.length - MAX_PREVIEW_LINES;
+        return `${lines.slice(0, MAX_PREVIEW_LINES).join("\n")}\n... ${hidden} more lines. Use Copy Script or Save Script for the complete script.`;
+      }
+
+      async function loadScriptSource() {
+        try {
+          const response = await fetch(SCRIPT_URL, { cache: "no-cache" });
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+          }
+          scriptSource = await response.text();
+          if (!/^EMBEDDED_JOB = None$/m.test(scriptSource)) {
+            throw new Error("missing EMBEDDED_JOB placeholder");
+          }
+          scriptSourceError = "";
+        } catch (error) {
+          scriptSource = "";
+          scriptSourceError = `Could not load ${SCRIPT_URL} (${error.message}). Serve this page over HTTP, not file://, to generate Python scripts.`;
+        }
+        updateSelectedDownloadCommand();
       }
 
       function updateSelectedDownloadCommand(selectedFiles = getSelectedFiles()) {
@@ -1833,18 +1900,27 @@
           updateCommandFormatControls();
           return;
         }
-        const downloads = buildCommandDownloadEntries(selectedFiles);
-        if (!downloads.length) {
+        if (commandFormat === "python" && !scriptSource) {
           copyableScript = "";
-          commandOutput.textContent = "No matching EAS XML exports are available for this command.";
+          commandOutput.textContent = scriptSourceError || "Loading the download script template...";
           updateCommandFormatControls();
           return;
         }
+        const job = buildScriptJob(selectedFiles);
         copyableScript = commandFormat === "python"
-          ? buildPythonDownloadScript(downloads)
-          : buildShellDownloadCommand(downloads);
-        commandOutput.textContent = copyableScript;
+          ? buildPythonDownloadScript(job)
+          : buildShellDownloadCommand(job, selectedFiles);
+        commandOutput.textContent = previewScript(copyableScript);
         updateCommandFormatControls();
+      }
+
+      function saveSelectedDownloadScript() {
+        if (!copyableScript) {
+          updateError("Select at least one file before saving the script.");
+          return;
+        }
+        const extension = commandFormat === "python" ? "py" : "sh";
+        downloadBlob(new Blob([copyableScript], { type: "text/plain" }), `eas_download.${extension}`);
       }
 
       async function writeClipboardText(text) {
@@ -1886,7 +1962,7 @@
         const selectedFiles = getSelectedFiles();
         const selectedCount = selectedFiles.length;
         const selectionDisabled = !querySession || downloadInProgress || queryInProgress;
-        const matchingXmlCount = getMatchingXmlProducts().length;
+        const matchingXmlCount = getMatchingProductCount();
         selectAllBtn.disabled = selectionDisabled || !querySession.files.length;
         clearSelectionBtn.disabled = selectionDisabled || !querySession.files.length;
         downloadList.querySelectorAll('input[type="checkbox"]').forEach((checkbox) => {
@@ -1910,30 +1986,11 @@
         });
       }
 
-      function renderDownloadResults(session, queryComplete = true) {
+      function renderResultRows(session) {
         downloadList.replaceChildren();
-        const resultCount = session.files.length;
-        queryReturnedRows.textContent = String(session.returnedRowCount);
-        queryDownloadableFiles.textContent = String(resultCount);
-        queryProject.textContent = session.project;
-        queryLimitStatus.textContent = session.reachedMaximum
-          ? `Reached ${session.maximumFiles}`
-          : "Not reached";
-
-        if (session.stopped) {
-          downloadSummary.textContent = "Query stopped. Partial results and generated script kept.";
-        } else if (session.failed) {
-          downloadSummary.textContent = `File-link export failed after EAS returned ${session.returnedRowCount} matching row${session.returnedRowCount === 1 ? "" : "s"}. Matching-product XML script remains available.`;
-        } else if (!queryComplete) {
-          downloadSummary.textContent = `EAS returned ${session.returnedRowCount} matching row${session.returnedRowCount === 1 ? "" : "s"}. Retrieving file links with optimized DbView export (request 2/2)...`;
-        } else {
-          downloadSummary.textContent = session.reachedMaximum
-            ? `EAS returned first ${session.maximumFiles} matching rows; ${resultCount} downloadable files found using ${session.requestCount} EAS requests. All files selected.`
-            : `EAS returned ${session.returnedRowCount} matching row${session.returnedRowCount === 1 ? "" : "s"}; ${resultCount} downloadable file${resultCount === 1 ? "" : "s"} found using ${session.requestCount} EAS requests. All files selected.`;
-        }
-
         const resultFragment = document.createDocumentFragment();
-        session.files.forEach((file, index) => {
+        const visibleFiles = session.files.slice(0, session.visibleCount);
+        visibleFiles.forEach((file, index) => {
           const item = document.createElement("div");
           item.className = "download-item";
 
@@ -1941,8 +1998,15 @@
           checkbox.id = `download-product-${index}`;
           checkbox.type = "checkbox";
           checkbox.value = String(index);
-          checkbox.checked = true;
-          checkbox.addEventListener("change", updateDownloadSelection);
+          checkbox.checked = !session.deselected.has(index);
+          checkbox.addEventListener("change", () => {
+            if (checkbox.checked) {
+              session.deselected.delete(index);
+            } else {
+              session.deselected.add(index);
+            }
+            updateDownloadSelection();
+          });
 
           const label = document.createElement("label");
           label.className = "download-name";
@@ -1964,6 +2028,31 @@
         });
         downloadList.appendChild(resultFragment);
 
+        const hiddenCount = session.files.length - visibleFiles.length;
+        showMoreBtn.hidden = hiddenCount <= 0;
+        showMoreBtn.textContent = `Show more files (${hiddenCount} not shown)`;
+      }
+
+      function renderDownloadResults(session, queryComplete = true) {
+        const resultCount = session.files.length;
+        queryReturnedRows.textContent = String(session.productCount);
+        queryDownloadableFiles.textContent = String(resultCount);
+        queryProject.textContent = session.project;
+        queryJobCount.textContent = String(session.jobCount);
+
+        const capNote = session.capped ? ` List trimmed to the first ${session.maxFiles} files.` : "";
+        if (session.stopped) {
+          downloadSummary.textContent = "Query stopped. Partial results and generated script kept.";
+        } else if (!queryComplete) {
+          downloadSummary.textContent = "Waiting for EAS to finish the query job...";
+        } else {
+          downloadSummary.textContent =
+            `EAS returned ${resultCount} downloadable file${resultCount === 1 ? "" : "s"} for ` +
+            `${session.productCount} matching product${session.productCount === 1 ? "" : "s"} ` +
+            `using ${session.jobCount} EAS job${session.jobCount === 1 ? "" : "s"}. All files selected.${capNote}`;
+        }
+
+        renderResultRows(session);
         downloadPanel.hidden = false;
         updateDownloadSelection();
       }
@@ -2017,6 +2106,14 @@
         return rawText.slice(0, 260);
       }
 
+      class ProxyRequestError extends Error {
+        constructor(message, status) {
+          super(message);
+          this.name = "ProxyRequestError";
+          this.status = status;
+        }
+      }
+
       async function fetchViaProxy(url, authHeaderValue, responseType, signal) {
         let targetUrl = normalizeEasTargetUrl(url);
 
@@ -2029,14 +2126,7 @@
         }
 
         async function requestThroughProxy(requestUrl) {
-          const requestHeaders = getTargetHostname(requestUrl) === new URL(DSS_ORIGIN).hostname
-            ? { Pragma: "DSSGET" }
-            : undefined;
-          return postToProxy({
-            url: requestUrl,
-            authHeaderValue,
-            requestHeaders,
-          }, signal);
+          return postToProxy({ url: requestUrl, authHeaderValue }, signal);
         }
 
         let response = await requestThroughProxy(targetUrl);
@@ -2060,28 +2150,31 @@
           const snippet = summarizeProxyErrorResponse(text, response.statusText);
 
           if (response.status === 403 && /origin not allowed/i.test(text)) {
-            throw new Error(
-              `Proxy rejected this page origin (${window.location.origin}) for target URL ${targetUrl}. Use GitHub Pages or serve locally from http://localhost, http://127.0.0.1, or IPv6 loopback after deploying current proxy-worker.js.`
+            throw new ProxyRequestError(
+              `Proxy rejected this page origin (${window.location.origin}) for target URL ${targetUrl}. Use GitHub Pages or serve locally from http://localhost, http://127.0.0.1, or IPv6 loopback after deploying current proxy-worker.js.`,
+              response.status
             );
           }
 
           if (response.status === 401 && /ORA-01017/i.test(text)) {
-            throw new Error("EAS authentication failed (invalid username/password). Check your EAS credentials.");
+            throw new ProxyRequestError("EAS authentication failed (invalid username/password). Check your EAS credentials.", response.status);
           }
 
           if (response.status === 403 && /target url not allowed/i.test(text)) {
-            throw new Error(
-              `Deployed proxy Worker blocked ${getTargetHostname(targetUrl)}. Deploy proxy-worker.js containing that host allowlist; DSS downloads also require its scoped Pragma: DSSGET forwarding. Target: ${targetUrl}`
+            throw new ProxyRequestError(
+              `Deployed proxy Worker blocked ${getTargetHostname(targetUrl)}. Deploy proxy-worker.js containing that host allowlist. Target: ${targetUrl}`,
+              response.status
             );
           }
 
           if (response.status === 403) {
-            throw new Error(
-              `Proxy request was forbidden (403) for target URL ${targetUrl}. Check proxy target-URL allowlist and EAS permissions for this query/project. Origin: ${window.location.origin}. Response: ${snippet || response.statusText}`
+            throw new ProxyRequestError(
+              `Proxy request was forbidden (403) for target URL ${targetUrl}. Check proxy target-URL allowlist and EAS permissions for this query/project. Origin: ${window.location.origin}. Response: ${snippet || response.statusText}`,
+              response.status
             );
           }
 
-          throw new Error(`Proxy request failed (${response.status}): ${snippet || response.statusText}`);
+          throw new ProxyRequestError(`Proxy request failed (${response.status}): ${snippet || response.statusText}`, response.status);
         }
 
         if (responseType === "blob") {
@@ -2093,35 +2186,6 @@
 
       async function fetchText(url, authHeaderValue, signal) {
         return fetchViaProxy(url, authHeaderValue, "text", signal);
-      }
-
-      async function fetchTextBeforeDeadline(url, authHeaderValue, signal, deadline, label) {
-        throwIfAborted(signal);
-        const remainingMs = deadline - Date.now();
-        if (remainingMs <= 0) {
-          throw new Error(`Query exceeded five-minute limit before ${label}.`);
-        }
-
-        const requestController = new AbortController();
-        let timedOut = false;
-        const abortFromParent = () => requestController.abort();
-        signal?.addEventListener("abort", abortFromParent, { once: true });
-        const timeoutId = window.setTimeout(() => {
-          timedOut = true;
-          requestController.abort();
-        }, remainingMs);
-
-        try {
-          return await fetchText(url, authHeaderValue, requestController.signal);
-        } catch (error) {
-          if (timedOut) {
-            throw new Error(`Query exceeded five-minute limit while ${label}. Narrow filters or lower Maximum Number of Files.`);
-          }
-          throw error;
-        } finally {
-          window.clearTimeout(timeoutId);
-          signal?.removeEventListener("abort", abortFromParent);
-        }
       }
 
       async function fetchBlob(url, authHeaderValue, signal) {
@@ -2143,6 +2207,8 @@
         let missingJobIdRetries = 0;
         let finished = false;
         const MAX_MISSING_JOB_RETRIES = 8;
+        const startedAt = Date.now();
+        let pollIntervalMs = POLL_INTERVAL_MS;
 
         console.info("EAS async job started", {
           requestUrl,
@@ -2150,9 +2216,10 @@
           initialPayload,
         });
 
-        while (attempts < MAX_POLL_ATTEMPTS) {
+        while (Date.now() - startedAt < JOB_TIMEOUT_MS) {
           attempts += 1;
-          await delay(POLL_INTERVAL_MS, signal);
+          await delay(pollIntervalMs, signal);
+          pollIntervalMs = Math.min(pollIntervalMs * 1.5, MAX_POLL_INTERVAL_MS);
 
           const pollText = await fetchText(jobUrl, authHeaderValue, signal);
           const pollPayload = parseResponsePayload(pollText);
@@ -2213,7 +2280,9 @@
         }
 
         if (!finished) {
-          throw new Error(`Polling timed out after ${POLL_TIMEOUT_SECONDS} seconds.`);
+          throw new Error(
+            `EAS job still running after ${Math.round(JOB_TIMEOUT_MS / 60000)} minutes. Narrow the query, or use the generated script, which can wait longer.`
+          );
         }
 
         return finalUrl;
@@ -2266,6 +2335,13 @@
         const selectedFiles = getSelectedFiles();
         if (!selectedFiles.length) {
           updateError("Select at least one file to download.");
+          return;
+        }
+        if (selectedFiles.length > BROWSER_ZIP_FILE_LIMIT) {
+          updateError(
+            `Browser zip downloads are limited to ${BROWSER_ZIP_FILE_LIMIT} files because they are built in memory. ` +
+              `Deselect files or use the generated script, which downloads everything over one connection.`
+          );
           return;
         }
 
@@ -2326,9 +2402,15 @@
           return;
         }
 
-        const matchingProducts = getMatchingXmlProducts();
-        if (!matchingProducts.length) {
-          updateError("Query returned no matching products with EAS object IDs.");
+        if (!querySession.productCount) {
+          updateError("Query returned no matching products.");
+          return;
+        }
+        if (querySession.productCount > BROWSER_XML_PRODUCT_LIMIT) {
+          updateError(
+            `Browser XML download is limited to ${BROWSER_XML_PRODUCT_LIMIT} products; this query matches ${querySession.productCount}. ` +
+              "Use the generated script with Download set to XML."
+          );
           return;
         }
 
@@ -2344,23 +2426,30 @@
             throw new Error("JSZip is not available. Cannot package selected XML files.");
           }
 
+          updateStatus("Requesting matching XML from EAS (one REST job)...");
+          const xmlResultUrl = await runAsyncEasRequest(
+            buildMetadataRequestUrl(querySession.dataProduct, querySession.query, querySession.project),
+            querySession.auth,
+            "XML job"
+          );
+          const products = parseProductDocuments(await fetchText(xmlResultUrl, querySession.auth));
+          querySession.jobCount += 1;
+          queryJobCount.textContent = String(querySession.jobCount);
           const zip = new JSZip();
           const usedNames = new Set();
-          for (const [index, product] of matchingProducts.entries()) {
-            updateStatus(`Downloading matching XML ${index + 1}/${matchingProducts.length}...`);
-            const xmlBlob = await fetchBlob(
-              buildObjectXmlExportUrl(querySession.dataProduct, product.objectId, querySession.project),
-              querySession.auth
+          products.forEach((product, index) => {
+            const xmlName = `${product.productId || `product-${index + 1}`}.xml`;
+            zip.file(
+              makeUniqueZipEntryName(xmlName, index, usedNames),
+              `<?xml version="1.0" encoding="UTF-8"?>\n${product.xml}`
             );
-            const xmlName = `${product.productId || product.objectId}.xml`;
-            zip.file(makeUniqueZipEntryName(xmlName, index, usedNames), xmlBlob);
-          }
+          });
 
           const safeDataProduct = querySession.dataProduct.replace(/[^a-zA-Z0-9._-]/g, "_") || "metadata";
           const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
           const outputName = `${safeDataProduct}-${timestamp}-xml.zip`;
 
-          updateStatus(`Packaging ${matchingProducts.length} matching XML file${matchingProducts.length === 1 ? "" : "s"}...`);
+          updateStatus(`Packaging ${products.length} matching XML file${products.length === 1 ? "" : "s"}...`);
           const zipBlob = await zip.generateAsync({
             type: "blob",
             compression: "STORE",
@@ -2388,14 +2477,164 @@
         return `'${String(value).replace(/'/g, `'"'"'`)}'`;
       }
 
+      async function loadFieldCatalogue(dataProduct) {
+        if (fieldCache.has(dataProduct)) {
+          return fieldCache.get(dataProduct);
+        }
+        for (const name of [dataProduct, "_header"]) {
+          try {
+            const response = await fetch(`${FIELD_CATALOGUE_URL}${encodeURIComponent(name)}.json`);
+            if (response.ok) {
+              const payload = await response.json();
+              const catalogue = { fields: payload.fields || [], headerOnly: name === "_header" };
+              fieldCache.set(dataProduct, catalogue);
+              return catalogue;
+            }
+          } catch (_networkError) {
+            // Fall through to the next candidate file.
+          }
+        }
+        return null;
+      }
+
+      function updateBuilderSelection() {
+        const entry = builderFields.find(([path]) => path === builderFieldSelect.value);
+        builderFieldDoc.textContent = entry ? entry[2] || `Type: ${entry[1] || "unknown"}` : "";
+        builderAddBtn.disabled = !entry;
+      }
+
+      function renderBuilderFields() {
+        const needle = builderFilterInput.value.trim().toLowerCase();
+        const previous = builderFieldSelect.value;
+        const fragment = document.createDocumentFragment();
+        builderFields
+          .filter(([path]) => !needle || path.toLowerCase().includes(needle))
+          .slice(0, 500)
+          .forEach(([path, type]) => {
+            const option = document.createElement("option");
+            option.value = path;
+            option.textContent = type ? `${path}  (${type})` : path;
+            fragment.appendChild(option);
+          });
+        builderFieldSelect.replaceChildren(fragment);
+        const stillListed = Array.from(builderFieldSelect.options).some((option) => option.value === previous);
+        if (stillListed) {
+          builderFieldSelect.value = previous;
+        } else if (builderFieldSelect.options.length) {
+          builderFieldSelect.selectedIndex = 0;
+        }
+        updateBuilderSelection();
+      }
+
+      async function refreshQueryBuilder() {
+        const dataProduct = dataProductInput.value;
+        const requestId = ++builderRequestId;
+        builderFields = [];
+        renderBuilderFields();
+        if (!dataProduct) {
+          builderStatus.textContent = "Select a data product to list its queryable fields.";
+          return;
+        }
+        builderStatus.textContent = `Loading fields for ${dataProduct}...`;
+        const catalogue = await loadFieldCatalogue(dataProduct);
+        if (requestId !== builderRequestId) {
+          return;
+        }
+        if (!catalogue) {
+          builderStatus.textContent = "Field list unavailable. Serve this page over HTTP with the fields/ folder deployed.";
+          return;
+        }
+        builderFields = catalogue.fields;
+        renderBuilderFields();
+        builderStatus.textContent = catalogue.headerOnly
+          ? `${dataProduct} has no schema in data model 10.0.2; showing the common Header fields (${builderFields.length}).`
+          : `${builderFields.length} fields for ${dataProduct}.`;
+      }
+
+      function buildConditionText() {
+        const field = builderFieldSelect.value;
+        const operator = builderOperatorSelect.value;
+        const value = builderValueInput.value.trim();
+        if (!field) {
+          throw new Error("Choose a field first.");
+        }
+        if (!value) {
+          throw new Error("Enter a value for the condition.");
+        }
+        if (value.includes("&")) {
+          throw new Error("Condition values cannot contain &.");
+        }
+        if (operator === "like") {
+          return `${field}=like*${value.replace(/%/g, "*").replace(/^\*+/, "")}`;
+        }
+        return `${field}${operator}${value}`;
+      }
+
+      function addBuilderCondition() {
+        try {
+          const condition = buildConditionText();
+          const existing = queryInput.value.trim().replace(/&+$/, "");
+          queryInput.value = existing ? `${existing}&${condition}` : condition;
+          builderValueInput.value = "";
+          updateError("");
+          clearQueryResults();
+        } catch (error) {
+          updateError(error.message || String(error));
+        }
+      }
+
+      function setContentWidth(pixels) {
+        const maxWidth = Math.max(MIN_CONTENT_WIDTH, document.documentElement.clientWidth - 38);
+        const width = Math.round(Math.min(Math.max(pixels, MIN_CONTENT_WIDTH), maxWidth));
+        document.documentElement.style.setProperty("--content-width", `${width}px`);
+      }
+
+      function currentContentWidth() {
+        return document.getElementById("mainContent").getBoundingClientRect().width;
+      }
+
+      widthHandle.addEventListener("pointerdown", (event) => {
+        event.preventDefault();
+        const startX = event.clientX;
+        const startWidth = currentContentWidth();
+        widthHandle.setPointerCapture(event.pointerId);
+        document.body.classList.add("is-resizing");
+
+        // The frame is centred, so each pixel the edge moves changes the width by two.
+        const onMove = (moveEvent) => setContentWidth(startWidth + 2 * (moveEvent.clientX - startX));
+        const onEnd = () => {
+          document.body.classList.remove("is-resizing");
+          widthHandle.removeEventListener("pointermove", onMove);
+          widthHandle.removeEventListener("pointerup", onEnd);
+          widthHandle.removeEventListener("pointercancel", onEnd);
+        };
+        widthHandle.addEventListener("pointermove", onMove);
+        widthHandle.addEventListener("pointerup", onEnd);
+        widthHandle.addEventListener("pointercancel", onEnd);
+      });
+
+      widthHandle.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+          return;
+        }
+        event.preventDefault();
+        setContentWidth(currentContentWidth() + (event.key === "ArrowRight" ? WIDTH_KEY_STEP : -WIDTH_KEY_STEP));
+      });
+
+      widthHandle.addEventListener("dblclick", () => {
+        document.documentElement.style.removeProperty("--content-width");
+      });
+
       dataProductTypeInput.addEventListener("change", () => {
         populateDataProductMenu();
         clearQueryResults();
+        refreshQueryBuilder();
       });
 
       dataProductInput.addEventListener("change", () => {
         updateDataProductDocLink();
         clearQueryResults();
+        refreshQueryBuilder();
       });
 
       projectInput.addEventListener("change", () => {
@@ -2416,6 +2655,22 @@
       populateDataProductMenu();
       applyTheme("dark");
       updateCommandFormatControls();
+      refreshQueryBuilder();
+      loadScriptSource();
+
+      builderFilterInput.addEventListener("input", renderBuilderFields);
+      builderFieldSelect.addEventListener("change", updateBuilderSelection);
+      builderAddBtn.addEventListener("click", addBuilderCondition);
+      [builderFilterInput, builderValueInput].forEach((input) => {
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            if (input === builderValueInput) {
+              addBuilderCondition();
+            }
+          }
+        });
+      });
 
       themeToggleBtn.addEventListener("click", toggleTheme);
 
@@ -2445,22 +2700,36 @@
       });
 
       selectAllBtn.addEventListener("click", () => {
-        downloadList.querySelectorAll('input[type="checkbox"]').forEach((checkbox) => {
-          checkbox.checked = true;
-        });
+        if (!querySession) {
+          return;
+        }
+        querySession.deselected.clear();
+        renderResultRows(querySession);
         updateDownloadSelection();
       });
 
       clearSelectionBtn.addEventListener("click", () => {
-        downloadList.querySelectorAll('input[type="checkbox"]').forEach((checkbox) => {
-          checkbox.checked = false;
-        });
+        if (!querySession) {
+          return;
+        }
+        querySession.files.forEach((_file, index) => querySession.deselected.add(index));
+        renderResultRows(querySession);
+        updateDownloadSelection();
+      });
+
+      showMoreBtn.addEventListener("click", () => {
+        if (!querySession) {
+          return;
+        }
+        querySession.visibleCount += RESULT_PAGE_SIZE;
+        renderResultRows(querySession);
         updateDownloadSelection();
       });
 
       downloadSelectedBtn.addEventListener("click", downloadSelectedFiles);
       downloadSelectedXmlBtn.addEventListener("click", downloadMatchingXmlFiles);
       copyScriptBtn.addEventListener("click", copySelectedDownloadScript);
+      saveScriptBtn.addEventListener("click", saveSelectedDownloadScript);
 
       stopQueryBtn.addEventListener("click", () => {
         if (!activeQueryAbortController) {
@@ -2490,7 +2759,7 @@
         const queryAbortController = new AbortController();
         activeQueryAbortController = queryAbortController;
         try {
-          const maximumFiles = parseMaximumFiles(maximumFilesInput.value || String(DEFAULT_MAXIMUM_FILES));
+          const maximumFiles = parseMaximumFiles(maximumFilesInput.value);
           clearQueryResults();
 
           setQueryInputsDisabled(true);
@@ -2498,74 +2767,70 @@
           stopQueryBtn.disabled = false;
 
           const auth = encodeAuth(username, password);
-          const dbViewRequestUrl = buildDbViewRequestUrl(dataProduct, query, project, maximumFiles);
-          const dbViewFileExportUrl = buildDbViewFileExportUrl(dataProduct, query, project, maximumFiles);
           const queryStartedAt = Date.now();
-          const queryDeadline = queryStartedAt + QUERY_TIMEOUT_MS;
+          let jobCount = 0;
+          let files;
 
-          updateStatus(`Request 1/2: asking EAS for first ${maximumFiles} matching products...`);
-          const dbViewHtml = await fetchTextBeforeDeadline(
-            dbViewRequestUrl,
-            auth,
-            queryAbortController.signal,
-            queryDeadline,
-            "retrieving matching products"
-          );
-          const products = extractDbViewProducts(dbViewHtml);
-          const returnedRowCount = extractDbViewReturnedRowCount(dbViewHtml) ?? products.length;
-          const reachedMaximum = returnedRowCount >= maximumFiles;
+          updateStatus("Submitting one EAS REST job for the matching file names...");
+          try {
+            const listingResultUrl = await runAsyncEasRequest(
+              buildDownloadableFileLookupUrl(dataProduct, query, project),
+              auth,
+              "File listing job",
+              queryAbortController.signal
+            );
+            jobCount += 1;
+            const listingText = await fetchText(listingResultUrl, auth, queryAbortController.signal);
+            if (/^\s*[<{]/.test(listingText)) {
+              throw new Error("EAS returned XML or job status instead of a file listing.");
+            }
+            files = extractDownloadableFiles(listingText);
+          } catch (listingError) {
+            if (isAbortError(listingError) || listingError.status === 401 || listingError.status === 403) {
+              throw listingError;
+            }
+            console.warn("File listing job failed; retrying with full product metadata", listingError);
+            updateStatus("File listing failed; retrying with full product metadata (one REST job)...");
+            const metadataResultUrl = await runAsyncEasRequest(
+              buildMetadataRequestUrl(dataProduct, query, project),
+              auth,
+              "Metadata job",
+              queryAbortController.signal
+            );
+            jobCount += 1;
+            const metadataText = await fetchText(metadataResultUrl, auth, queryAbortController.signal);
+            files = filesFromProducts(parseProductDocuments(metadataText));
+          }
+
+          const productCount = countDistinctProducts(files);
+          const capped = maximumFiles > 0 && files.length > maximumFiles;
+          if (capped) {
+            files = files.slice(0, maximumFiles);
+          }
           querySession = {
             auth,
             project,
             dataProduct,
             query,
-            maximumFiles,
-            returnedRowCount,
-            reachedMaximum,
-            products,
-            files: [],
-            requestCount: 1,
+            maxFiles: maximumFiles,
+            capped,
+            files,
+            productCount,
+            deselected: new Set(),
+            visibleCount: RESULT_PAGE_SIZE,
+            jobCount,
           };
-          queryInProgress = products.length > 0;
-          renderDownloadResults(querySession, !products.length);
-
-          if (!products.length) {
-            queryInProgress = false;
-            updateStatus("Query complete in one EAS request. EAS returned 0 matching rows.");
-            return;
-          }
-
-          updateStatus("Request 2/2: retrieving all matching DSS links with one optimized DbView export...");
-          const fileListText = await fetchTextBeforeDeadline(
-            dbViewFileExportUrl,
-            auth,
-            queryAbortController.signal,
-            queryDeadline,
-            "retrieving optimized file links"
-          );
-          const files = extractDbViewFileLinks(fileListText);
-          if (!files.length) {
-            throw new Error(`Found ${products.length} products, but the optimized DbView export returned no file links.`);
-          }
-
-          querySession.files = files;
-          querySession.requestCount = 2;
           queryInProgress = false;
           renderDownloadResults(querySession);
           const elapsedSeconds = Math.max(1, Math.round((Date.now() - queryStartedAt) / 1000));
           updateStatus(
-            reachedMaximum
-              ? `Query complete in ${elapsedSeconds}s using 2 EAS requests. EAS returned first ${returnedRowCount} matching rows; found ${files.length} DSS file${files.length === 1 ? "" : "s"}.`
-              : `Query complete in ${elapsedSeconds}s using 2 EAS requests. Found ${files.length} DSS file${files.length === 1 ? "" : "s"} from ${returnedRowCount} matching row${returnedRowCount === 1 ? "" : "s"}.`
+            `Query complete in ${elapsedSeconds}s using ${jobCount} EAS job${jobCount === 1 ? "" : "s"}. ` +
+              `Found ${files.length} DSS file${files.length === 1 ? "" : "s"} from ${productCount} product${productCount === 1 ? "" : "s"}.`
           );
         } catch (error) {
           if (isAbortError(error)) {
-            if (querySession) {
-              querySession.stopped = true;
-              renderDownloadResults(querySession, false);
-            }
             updateError("");
-            updateStatus("Query stopped. Partial results and generated script were kept.");
+            updateStatus("Query stopped.");
             return;
           }
           console.error("EAS query request failed", {
@@ -2574,10 +2839,6 @@
             project,
             dataProduct,
           });
-          if (querySession) {
-            querySession.failed = true;
-            renderDownloadResults(querySession, false);
-          }
           updateError(error.message || String(error));
           updateStatus("Request failed.");
         } finally {

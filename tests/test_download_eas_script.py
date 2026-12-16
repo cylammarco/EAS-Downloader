@@ -1,8 +1,16 @@
+import hashlib
+import http.server
 import importlib.util
-from pathlib import Path
+import json
+import os
+import socketserver
 import tempfile
+import threading
 import unittest
+from functools import partial
+from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qsl, urlsplit
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "download_eas_script.py"
@@ -10,111 +18,407 @@ SPEC = importlib.util.spec_from_file_location("download_eas_script", MODULE_PATH
 DOWNLOADER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(DOWNLOADER)
 
+GOOD_AUTH = "Basic " + __import__("base64").b64encode(b"user:secret").decode()
+FILES = {"EUC_A.fits": b"A" * 5000, "EUC_B.fits": b"B" * 3000, "EUC_C.fits": b"C" * 100}
 
-class QueryChunkingTest(unittest.TestCase):
-    def test_chunk_product_ids_preserves_order_and_size(self):
-        chunks = list(DOWNLOADER.chunk_product_ids(["one", "two", "three", "four", "five"], 2))
 
-        self.assertEqual(chunks, [["one", "two"], ["three", "four"], ["five"]])
+def product_xml(product_id, file_name, content):
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<ns:DpdVisCalibratedQuadFrame xmlns:ns=\"http://euclid.esa.org/schema/dpd\">"
+        "<Header><ProductId>%s</ProductId><ProductType>DpdVisCalibratedQuadFrame</ProductType></Header>"
+        '<Data><DataStorage><DataContainer filestatus="PROPOSED" checksumMethod="MD5" checksumValue="%s">'
+        "<FileName>%s</FileName></DataContainer></DataStorage></Data></ns:DpdVisCalibratedQuadFrame>"
+        % (product_id, hashlib.md5(content).hexdigest(), file_name)
+    )
 
-    def test_chunk_query_keeps_original_filters_and_adds_id_filter(self):
-        query = DOWNLOADER.build_chunk_query("Header.DataSetRelease=Q1", ["one", "two"])
+
+class FakeEas(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    state = None
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body, content_type="text/plain", extra=None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        state = self.server.state
+        state["requests"].append((self.path, dict(self.headers)))
+        if self.headers.get("Authorization") != GOOD_AUTH:
+            self.reply(403, b"Secure server - provide authorization")
+            return
+        parts = urlsplit(self.path)
+        if parts.path == "/REST":
+            self.handle_rest(parts, state)
+        elif parts.path.lstrip("/") in FILES:
+            self.handle_file(parts.path.lstrip("/"))
+        else:
+            self.reply(404, b"not found")
+
+    def handle_rest(self, parts, state):
+        params = parse_qsl(parts.query, keep_blank_values=True)
+        job_id = dict(params).get("job_id")
+        if job_id is None:
+            state["submitted"].append(params)
+            body = json.dumps({"status": "RUNNING", "url": "http://%s/REST?job_id=1" % self.headers["Host"]})
+            self.reply(200, body.encode(), "application/json")
+        elif "result" in dict(params):
+            is_listing = any(key == "fields" for key, _ in state["submitted"][-1])
+            if is_listing:
+                text = "Header.ProductId.LimitedString,Data.DataStorage.DataContainer.FileName\n"
+                text += "".join("prod-%s,%s\n" % (name, name) for name in FILES)
+                self.reply(200, text.encode(), "text/csv")
+            else:
+                text = "".join(product_xml("prod-" + name, name, data) for name, data in FILES.items())
+                self.reply(200, text.encode(), "application/xml")
+        elif state["polls"] < state["polls_needed"]:
+            state["polls"] += 1
+            body = json.dumps({"status": "RUNNING", "url": "http://%s/REST?job_id=1" % self.headers["Host"]})
+            self.reply(200, body.encode(), "application/json")
+        else:
+            body = json.dumps({"status": "FINISHED", "url": "http://%s/REST?job_id=1&result=1" % self.headers["Host"]})
+            self.reply(200, body.encode(), "application/json")
+
+    def handle_file(self, name):
+        data = FILES[name]
+        range_header = self.headers.get("Range")
+        if range_header:
+            start = int(range_header.split("=")[1].rstrip("-"))
+            self.reply(206, data[start:], "application/octet-stream")
+        else:
+            self.reply(200, data, "application/octet-stream")
+
+
+class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.connections = 0
+
+    def get_request(self):
+        request = super().get_request()
+        self.connections += 1
+        return request
+
+
+class FakeServerCase(unittest.TestCase):
+    def setUp(self):
+        self.server = ThreadingServer(("127.0.0.1", 0), FakeEas)
+        self.server.state = {"requests": [], "submitted": [], "polls": 0, "polls_needed": 2}
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.netloc = "127.0.0.1:%d" % self.server.server_address[1]
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sessions = []
+
+    def tearDown(self):
+        for session in self.sessions:
+            session.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def session(self, password="secret"):
+        session = DOWNLOADER.EasSession(
+            "user", password, use_tls=False, host_check=lambda host: True, sleep=lambda seconds: None
+        )
+        self.sessions.append(session)
+        return session
+
+    def url(self, path):
+        return "http://%s/%s" % (self.netloc, path)
+
+
+class QueryConstructionTest(unittest.TestCase):
+    def test_spaces_around_equals_are_accepted(self):
+        url = DOWNLOADER.build_metadata_url("DpdVisCalibratedQuadFrame", "Header.DataSetRelease = DR1_R1", "EUCLID")
 
         self.assertEqual(
-            query,
-            "Header.DataSetRelease=Q1&Header.ProductId.LimitedString=includes(one,two)",
+            url,
+            "https://eas-dps-rest-ops.esac.esa.int/REST?class_name=DpdVisCalibratedQuadFrame"
+            "&Header.DataSetRelease=DR1_R1&PROJECT=EUCLID&make_asy=True",
         )
 
-    def test_lookup_query_requests_only_product_ids(self):
-        query = DOWNLOADER.build_eas_query(
-            "https://example.invalid/REST?class_name=",
-            "DpdMerFinalCatalog",
-            "Header.DataSetRelease=Q1",
-            "EUCLID",
-            fields=DOWNLOADER.PRODUCT_ID_FIELD,
+    def test_empty_query_matches_all_with_the_product_id_filter(self):
+        url = DOWNLOADER.build_metadata_url("DpdVisCalibratedQuadFrame", "", "EUCLID")
+
+        self.assertIn("Header.ProductId.LimitedString!=%22%22", url)
+        self.assertNotIn("&&", url)
+
+    def test_comparison_operators_use_the_harvester_suffix_syntax(self):
+        pairs = DOWNLOADER.parse_query("Data.TileIndex>=10&Data.TileIndex<20&Header.Curator!=bob&A>1&B<=2")
+
+        self.assertEqual(
+            pairs,
+            [
+                ("Data.TileIndex.ge", "10"),
+                ("Data.TileIndex.lt", "20"),
+                ("Header.Curator!", "bob"),
+                ("A.gt", "1"),
+                ("B.le", "2"),
+            ],
         )
 
-        self.assertIn("fields=Header.ProductId.LimitedString", query)
-        self.assertNotIn("file_format=TGZ", query)
+    def test_sql_like_is_converted_to_rest_wildcards(self):
+        pairs = DOWNLOADER.parse_query("Header.DataSetRelease LIKE DR1_WL%_R1")
 
-    def test_empty_query_matches_all_without_empty_filter(self):
-        query = DOWNLOADER.build_eas_query(
-            "https://example.invalid/REST?class_name=",
-            "DpdVisCalibratedQuadFrame",
-            "",
-            "EUCLID",
-            fields=DOWNLOADER.PRODUCT_ID_FIELD,
-        )
+        self.assertEqual(pairs, [("Header.DataSetRelease", "like*DR1_WL*_R1")])
 
-        self.assertIn("class_name=DpdVisCalibratedQuadFrame", query)
-        self.assertIn("make_asy=True", query)
-        self.assertIn('Header.ProductId.LimitedString!=""', query)
-        self.assertNotIn("&&", query)
+    def test_malformed_token_is_rejected(self):
+        with self.assertRaises(ValueError):
+            DOWNLOADER.parse_query("not a condition")
 
-    def test_save_metadata_xml_writes_to_requested_output_directory(self):
-        product_xml = """<Product><ProductId>product-123</ProductId><FileName>data.fits</FileName></Product>"""
-        with tempfile.TemporaryDirectory() as output_directory:
-            DOWNLOADER.saveMetaAndData(
-                [product_xml],
-                product_type="DpdVisCalibratedQuadFrame",
-                xml_output_directory=output_directory,
-            )
+    def test_listing_job_requests_only_product_id_and_file_name(self):
+        url = DOWNLOADER.build_listing_url("DpdVisCalibratedQuadFrame", "", "EUCLID")
 
-            output_file = Path(output_directory) / "DpdVisCalibratedQuadFrame__product-123.xml"
-            self.assertTrue(output_file.is_file())
-            self.assertEqual(output_file.read_text(), product_xml)
+        self.assertIn("fields=Header.ProductId.LimitedString:Data.DataStorage.DataContainer.FileName", url)
 
-    def test_script_exposes_xml_data_and_both_download_options(self):
+    def test_file_urls_use_the_dss_without_double_slashes(self):
+        self.assertEqual(DOWNLOADER.dss_url("/a/b c.fits"), "https://euclidsoc.esac.esa.int/a/b%20c.fits")
+        with self.assertRaises(ValueError):
+            DOWNLOADER.dss_url("  ")
+
+
+class ParsingTest(unittest.TestCase):
+    def test_concatenated_documents_are_split_and_described(self):
+        text = product_xml("p1", "one.fits", b"1") + product_xml("p2", "two.fits", b"2")
+
+        documents = DOWNLOADER.split_product_documents(text)
+        described = [DOWNLOADER.describe_product(document) for document in documents]
+
+        self.assertEqual([item["product_id"] for item in described], ["p1", "p2"])
+        self.assertEqual(described[0]["files"][0]["name"], "one.fits")
+        self.assertEqual(described[0]["files"][0]["md5"], hashlib.md5(b"1").hexdigest())
+
+    def test_listing_csv_with_and_without_header_is_deduplicated(self):
+        with_header = "Header.ProductId.LimitedString,Data.DataStorage.DataContainer.FileName\np1,a.fits\np2,a.fits\np3,b.fits\n"
+        without_header = "p1,a.fits\np2,b.fits\n"
+
+        self.assertEqual([item["name"] for item in DOWNLOADER.parse_file_listing(with_header)], ["a.fits", "b.fits"])
+        self.assertEqual([item["name"] for item in DOWNLOADER.parse_file_listing(without_header)], ["a.fits", "b.fits"])
+
+    def test_xml_files_are_written_one_per_product(self):
+        documents = DOWNLOADER.split_product_documents(product_xml("p1", "one.fits", b"1") + product_xml("p2", "two.fits", b"2"))
+        with tempfile.TemporaryDirectory() as directory:
+            DOWNLOADER.save_xml_products(documents, directory, log=lambda message: None)
+
+            names = sorted(os.listdir(directory))
+
+        self.assertEqual(names, ["DpdVisCalibratedQuadFrame__p1.xml", "DpdVisCalibratedQuadFrame__p2.xml"])
+
+    def test_job_status_parses_json_and_python_dict_text(self):
+        self.assertEqual(DOWNLOADER.parse_job('{"status": "RUNNING", "url": "u"}')["status"], "RUNNING")
+        self.assertEqual(DOWNLOADER.parse_job("{'status': 'FINISHED', 'url': 'u'}")["status"], "FINISHED")
+        self.assertIsNone(DOWNLOADER.parse_job("<xml/>"))
+
+
+class SecurityTest(unittest.TestCase):
+    def test_credentials_are_never_sent_outside_eas(self):
+        session = DOWNLOADER.EasSession("user", "secret")
+
+        for url in (
+            "https://evil.example.com/REST",
+            "https://other.esac.esa.int/REST",
+            "http://eas-dps-rest-ops.esac.esa.int/REST",
+            "https://esac.esa.int.evil.com/",
+            "https://euclidsoc.esac.esa.int:8443/",
+            "https://user@euclidsoc.esac.esa.int/",
+        ):
+            with self.assertRaises(DOWNLOADER.EasError):
+                session.open(url)
+        self.assertEqual(session.connections_opened, 0)
+
+        for host in (
+            "eas-dps-rest-ops.esac.esa.int",
+            "eas-dps-rest-ops-node12.esac.esa.int",
+            "euclidsoc.esac.esa.int",
+        ):
+            with self.subTest(host=host):
+                self.assertIsNotNone(DOWNLOADER.TRUSTED_HOST_RE.fullmatch(host))
+
+    def test_password_is_not_a_cli_argument(self):
+        options = {option for action in DOWNLOADER.build_parser()._actions for option in action.option_strings}
+        self.assertNotIn("--password", options)
+
+    def test_password_uses_getpass_when_environment_variable_is_empty(self):
+        args = DOWNLOADER.build_parser().parse_args(["--username", "user"])
+        with patch.dict(os.environ, {"EAS_PASSWORD": ""}), patch.object(
+            DOWNLOADER.getpass, "getpass", return_value="entered-in-terminal"
+        ) as prompt:
+            credentials = DOWNLOADER.resolve_credentials(args)
+
+        self.assertEqual(credentials, ("user", "entered-in-terminal"))
+        prompt.assert_called_once()
+
+    def test_script_does_not_write_credentials_to_disk(self):
         source = MODULE_PATH.read_text()
 
-        self.assertIn('"--download"', source)
-        self.assertIn('choices=("xml", "data", "both")', source)
-        self.assertIn('"--xml_output_dir"', source)
-        self.assertIn('"--data_output_dir"', source)
-        self.assertIn('download_xml=args.download in ("xml", "both")', source)
-        self.assertIn('download_data=args.download in ("data", "both")', source)
+        self.assertNotIn("open(args.password", source)
+        self.assertNotIn('"w").write(password', source)
 
-    def test_data_only_mode_downloads_dss_without_saving_xml(self):
-        product_xml = """<Product><ProductId>product-123</ProductId><FileName>data.fits</FileName></Product>"""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            xml_directory = Path(temporary_directory) / "xml"
-            data_directory = Path(temporary_directory) / "data"
-            with patch.object(DOWNLOADER, "downloadDssFile") as download_dss_file:
-                DOWNLOADER.saveMetaAndData(
-                    [product_xml],
-                    product_type="DpdVisCalibratedQuadFrame",
-                    xml_output_directory=str(xml_directory),
-                    data_output_directory=str(data_directory),
-                    download_xml=False,
-                    download_data=True,
-                )
 
-            self.assertFalse(xml_directory.exists())
-            download_dss_file.assert_called_once_with(
-                DOWNLOADER.BASE_DSS_URL,
-                "data.fits",
-                None,
-                None,
-                str(data_directory),
-            )
+class RestFlowTest(FakeServerCase):
+    def test_async_job_is_polled_until_finished_and_returns_the_result(self):
+        session = self.session()
 
-    def test_both_mode_saves_xml_and_downloads_dss(self):
-        product_xml = """<Product><ProductId>product-123</ProductId><FileName>data.fits</FileName></Product>"""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            xml_directory = Path(temporary_directory) / "xml"
-            data_directory = Path(temporary_directory) / "data"
-            with patch.object(DOWNLOADER, "downloadDssFile") as download_dss_file:
-                DOWNLOADER.saveMetaAndData(
-                    [product_xml],
-                    product_type="DpdVisCalibratedQuadFrame",
-                    xml_output_directory=str(xml_directory),
-                    data_output_directory=str(data_directory),
-                    download_xml=True,
-                    download_data=True,
-                )
+        text = DOWNLOADER.run_rest_job(session, self.url("REST?class_name=X"), log=lambda message: None, sleep=lambda s: None)
 
-            self.assertTrue((xml_directory / "DpdVisCalibratedQuadFrame__product-123.xml").is_file())
-            download_dss_file.assert_called_once()
+        self.assertIn("prod-EUC_A.fits", text)
+        self.assertEqual(self.server.state["polls"], 2)
+        self.assertEqual(self.server.connections, 1)
+
+    def test_bad_credentials_raise_an_auth_error_without_retrying(self):
+        session = self.session(password="wrong")
+
+        with self.assertRaises(DOWNLOADER.EasAuthError) as context:
+            session.read_text(self.url("REST?class_name=X"))
+
+        self.assertIn("Secure server - provide authorization", str(context.exception))
+        self.assertEqual(len(self.server.state["requests"]), 1)
+
+    def test_requests_use_basic_auth_and_never_the_legacy_dssget_header_by_default(self):
+        session = self.session()
+        DOWNLOADER.download_file(session, self.url("EUC_C.fits"), self.tmp.name)
+
+        headers = self.server.state["requests"][0][1]
+        self.assertEqual(headers["Authorization"], GOOD_AUTH)
+        self.assertNotIn("Pragma", headers)
+
+
+class DownloadTest(FakeServerCase):
+    def entries(self, names):
+        return [{"url": self.url(name), "md5": hashlib.md5(FILES[name]).hexdigest()} for name in names]
+
+    def test_a_whole_file_list_uses_one_sustained_connection(self):
+        session = self.session()
+
+        counts = DOWNLOADER.download_files(session, self.entries(FILES), self.tmp.name, log=lambda message: None)
+
+        self.assertEqual(counts["downloaded"], 3)
+        self.assertEqual(self.server.connections, 1)
+        self.assertEqual(session.connections_opened, 1)
+        for name, data in FILES.items():
+            self.assertEqual((Path(self.tmp.name) / name).read_bytes(), data)
+
+    def test_existing_files_are_skipped_and_partial_files_resume(self):
+        (Path(self.tmp.name) / "EUC_B.fits").write_bytes(FILES["EUC_B.fits"])
+        (Path(self.tmp.name) / "EUC_A.fits.part").write_bytes(FILES["EUC_A.fits"][:1200])
+        session = self.session()
+
+        counts = DOWNLOADER.download_files(session, self.entries(["EUC_A.fits", "EUC_B.fits"]), self.tmp.name, log=lambda message: None)
+
+        self.assertEqual((counts["downloaded"], counts["skipped"]), (1, 1))
+        self.assertEqual((Path(self.tmp.name) / "EUC_A.fits").read_bytes(), FILES["EUC_A.fits"])
+        range_headers = [h.get("Range") for _, h in self.server.state["requests"]]
+        self.assertIn("bytes=1200-", range_headers)
+
+    def test_checksum_mismatch_is_reported(self):
+        entry = {"url": self.url("EUC_C.fits"), "md5": "0" * 32}
+
+        counts = DOWNLOADER.download_files(self.session(), [entry], self.tmp.name, log=lambda message: None)
+
+        self.assertEqual(counts["checksum"], 1)
+
+    def test_missing_remote_file_is_counted_not_fatal(self):
+        counts = DOWNLOADER.download_files(
+            self.session(), [{"url": self.url("EUC_Z.fits"), "md5": None}], self.tmp.name, log=lambda message: None
+        )
+
+        self.assertEqual(counts["missing"], 1)
+
+
+class CommandLineTest(FakeServerCase):
+    def run_main(self, *arguments):
+        patched = partial(DOWNLOADER.EasSession, use_tls=False, host_check=lambda host: True, sleep=lambda s: None)
+        with patch.object(DOWNLOADER, "EasSession", patched), patch.object(
+            DOWNLOADER, "EAS_REST_URL", "http://%s/REST" % self.netloc
+        ), patch.object(DOWNLOADER, "BASE_DSS_URL", "http://%s/" % self.netloc), patch.dict(
+            os.environ, {"EAS_USERNAME": "user", "EAS_PASSWORD": "secret"}
+        ), patch.object(DOWNLOADER.time, "sleep", lambda s: None):
+            return DOWNLOADER.main(list(arguments), log=lambda message: None)
+
+    def test_data_download_runs_one_listing_job_and_one_connection(self):
+        data_dir = os.path.join(self.tmp.name, "data")
+
+        code = self.run_main(
+            "--data_product", "DpdVisCalibratedQuadFrame", "--query", "Header.DataSetRelease = DR1_R1",
+            "--download", "data", "--data_output_dir", data_dir,
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(os.listdir(data_dir)), sorted(FILES))
+        self.assertEqual(len(self.server.state["submitted"]), 1)
+        submitted = dict(self.server.state["submitted"][0])
+        self.assertEqual(submitted["Header.DataSetRelease"], "DR1_R1")
+        self.assertEqual(submitted["PROJECT"], "EUCLID")
+        self.assertEqual(self.server.connections, 1)
+
+    def test_both_mode_saves_xml_and_data_from_a_single_metadata_job(self):
+        xml_dir = os.path.join(self.tmp.name, "xml")
+        data_dir = os.path.join(self.tmp.name, "data")
+
+        code = self.run_main(
+            "--data_product", "DpdVisCalibratedQuadFrame", "--download", "both",
+            "--xml_output_dir", xml_dir, "--data_output_dir", data_dir,
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(os.listdir(xml_dir)), 3)
+        self.assertEqual(len(os.listdir(data_dir)), 3)
+        self.assertEqual(len(self.server.state["submitted"]), 1)
+        self.assertNotIn("fields", dict(self.server.state["submitted"][0]))
+
+    def test_list_only_prints_urls_without_downloading(self):
+        data_dir = os.path.join(self.tmp.name, "data")
+
+        code = self.run_main("--data_product", "DpdVisCalibratedQuadFrame", "--download", "data", "--list_only", "--data_output_dir", data_dir)
+
+        self.assertEqual(code, 0)
+        self.assertFalse(os.path.exists(data_dir))
+
+    def test_max_files_limits_the_download(self):
+        data_dir = os.path.join(self.tmp.name, "data")
+
+        self.run_main("--data_product", "DpdVisCalibratedQuadFrame", "--download", "data", "--max_files", "1", "--data_output_dir", data_dir)
+
+        self.assertEqual(len(os.listdir(data_dir)), 1)
+
+    def test_authentication_failure_returns_a_distinct_exit_code(self):
+        with patch.dict(os.environ, {"EAS_PASSWORD": "wrong"}):
+            patched = partial(DOWNLOADER.EasSession, use_tls=False, host_check=lambda host: True, sleep=lambda s: None)
+            with patch.object(DOWNLOADER, "EasSession", patched), patch.object(
+                DOWNLOADER, "EAS_REST_URL", "http://%s/REST" % self.netloc
+            ):
+                code = DOWNLOADER.main(["--username", "user", "--data_product", "DpdX", "--download", "data"])
+
+        self.assertEqual(code, 2)
+
+    def test_explicit_file_list_downloads_without_a_query(self):
+        data_dir = os.path.join(self.tmp.name, "data")
+        patched = partial(DOWNLOADER.EasSession, use_tls=False, host_check=lambda host: True, sleep=lambda s: None)
+        with patch.object(DOWNLOADER, "EasSession", patched), patch.dict(os.environ, {"EAS_USERNAME": "user", "EAS_PASSWORD": "secret"}):
+            code = DOWNLOADER.main(["--download", "data", "--data_output_dir", data_dir], files=[self.url("EUC_A.fits"), self.url("EUC_C.fits")], log=lambda m: None)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.server.state["submitted"], [])
+        self.assertEqual(self.server.connections, 1)
+
+
+class EmbeddedJobTest(unittest.TestCase):
+    def test_embedded_job_supplies_defaults(self):
+        with patch.object(DOWNLOADER, "EMBEDDED_JOB", {"data_product": "DpdX", "query": "A=1", "project": "TEST", "download": "both"}):
+            args = DOWNLOADER.build_parser().parse_args([])
+
+        self.assertEqual((args.data_product, args.query, args.project, args.download), ("DpdX", "A=1", "TEST", "both"))
 
 
 if __name__ == "__main__":
