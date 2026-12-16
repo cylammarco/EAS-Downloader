@@ -96,7 +96,7 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn('const FIELD_CATALOGUE_URL = "./fields/";', INDEX_HTML)
         self.assertIn('fetch(`${FIELD_CATALOGUE_URL}index.json`)', INDEX_HTML)
         self.assertIn("availableProducts.has(dataProduct)", INDEX_HTML)
-        self.assertIn('fetch(`${FIELD_CATALOGUE_URL}header.json`)', INDEX_HTML)
+        self.assertIn('return readFieldCatalogue("header");', INDEX_HTML)
         self.assertIn("async function loadFieldCatalogue(dataProduct)", INDEX_HTML)
         self.assertTrue((ROOT / "fields" / "header.json").is_file())
         self.assertTrue((ROOT / "fields" / "index.json").is_file())
@@ -145,17 +145,14 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertNotIn("buildDbViewRequestUrl", INDEX_HTML)
         self.assertNotIn("mainpref_numrows", INDEX_HTML)
 
-    def test_query_uses_one_async_listing_job_with_full_xml_fallback(self):
-        query_flow = INDEX_HTML.split('form.addEventListener("submit"', 1)[1]
-        self.assertIn('buildDownloadableFileLookupUrl(dataProduct, query, project)', query_flow)
-        self.assertIn('"File listing job"', query_flow)
-        self.assertIn("extractDownloadableFiles(listingText)", query_flow)
-        self.assertIn('buildMetadataRequestUrl(dataProduct, query, project)', query_flow)
-        self.assertIn('"Metadata job"', query_flow)
-        self.assertIn("filesFromProducts(parseProductDocuments(metadataText))", query_flow)
-        self.assertEqual(query_flow.count("await runAsyncEasRequest("), 2)
-        self.assertNotIn("for (let chunkIndex", query_flow)
-        self.assertNotIn("fetchObjectXmlChunk", query_flow)
+    def test_small_queries_use_scoped_xml_without_the_nested_filename_projection(self):
+        query_flow = INDEX_HTML.split("async function queryFiles(", 1)[1].split("function clearQueryResults()", 1)[0]
+        self.assertIn("maximumFiles && maximumFiles <= ID_LOOKUP_LIMIT", query_flow)
+        self.assertIn("buildEasRequestUrl(dataProduct, query, project, { fields: PRODUCT_ID_FIELD })", query_flow)
+        self.assertIn("buildMetadataRequestUrl(dataProduct, productIdQuery(selected), project)", query_flow)
+        self.assertIn("buildDownloadableFileLookupUrl(dataProduct, query, project)", query_flow)
+        self.assertIn("parseProductDocuments(xml, false)", query_flow)
+        self.assertNotIn("fetchObjectXmlChunk", INDEX_HTML)
 
     def test_rest_job_polling_has_backoff_and_thirty_minute_timeout(self):
         self.assertIn("const POLL_INTERVAL_MS = 2000;", INDEX_HTML)
@@ -164,14 +161,15 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn("async function runAsyncEasRequest", INDEX_HTML)
         self.assertIn("let pollIntervalMs = POLL_INTERVAL_MS;", INDEX_HTML)
         self.assertIn("Math.min(pollIntervalMs * 1.5, MAX_POLL_INTERVAL_MS)", INDEX_HTML)
-        self.assertIn("Date.now() - startedAt < JOB_TIMEOUT_MS", INDEX_HTML)
+        self.assertIn("setTimeout(stop, JOB_TIMEOUT_MS)", INDEX_HTML)
+        self.assertIn("clearTimeout(timer)", INDEX_HTML)
+        self.assertIn('if (status === "FINISHED")', INDEX_HTML)
 
     def test_transient_proxy_errors_retry_same_get_without_metadata_fallback(self):
         self.assertIn("const MAX_TRANSIENT_READ_RETRIES = 3;", INDEX_HTML)
         self.assertIn("async function fetchTextWithTransientRetry(url, authHeaderValue, signal, label)", INDEX_HTML)
-        query_flow = INDEX_HTML.split('form.addEventListener("submit"', 1)[1]
-        self.assertIn("isTransientReadError(listingError)", query_flow)
-        self.assertIn("const pollText = await fetchTextWithTransientRetry(", INDEX_HTML)
+        self.assertIn("error instanceof EasJobError || error.status === 400", INDEX_HTML)
+        self.assertIn("text = await fetchTextWithTransientRetry(", INDEX_HTML)
 
     def test_browser_zip_does_not_require_unsafe_eval_or_external_stylesheet(self):
         self.assertIn('src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"', INDEX_HTML)
@@ -189,7 +187,7 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn("queryProject.textContent = session.project;", INDEX_HTML)
         self.assertIn("queryJobCount.textContent = String(session.jobCount);", INDEX_HTML)
 
-    def test_maximum_files_is_optional_and_applied_after_query(self):
+    def test_maximum_files_is_optional_and_caps_products_before_file_lookup(self):
         self.assertIn('<label for="maximumFiles">Maximum Number of Files (optional)</label>', INDEX_HTML)
         maximum_input = re.search(r'<input\s+id="maximumFiles"[\s\S]*?/>', INDEX_HTML)
         self.assertIsNotNone(maximum_input)
@@ -197,8 +195,9 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertNotIn('value="1000"', maximum_input.group(0))
         self.assertIn("function parseMaximumFiles(value)", INDEX_HTML)
         self.assertIn('return text ? parsePositiveInteger(text, "Maximum number of files") : 0;', INDEX_HTML)
-        self.assertIn("const capped = maximumFiles > 0 && files.length > maximumFiles;", INDEX_HTML)
-        self.assertIn("files = files.slice(0, maximumFiles);", INDEX_HTML)
+        self.assertIn("parseProductIds(idText, maximumFiles)", INDEX_HTML)
+        self.assertIn("if (selected.length < maximumFiles)", INDEX_HTML)
+        self.assertIn("files: maximumFiles ? files.slice(0, maximumFiles) : files", INDEX_HTML)
 
     def test_result_rows_are_selected_by_default_and_paged(self):
         self.assertIn("checkbox.checked = !session.deselected.has(index);", INDEX_HTML)
@@ -230,14 +229,14 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn("querySession.productCount > BROWSER_XML_PRODUCT_LIMIT", INDEX_HTML)
         self.assertIn('"Requesting matching XML from EAS (one REST job)..."', INDEX_HTML)
         self.assertIn("buildMetadataRequestUrl(querySession.dataProduct, querySession.query, querySession.project)", INDEX_HTML)
-        self.assertIn('fetchTextWithTransientRetry(xmlResultUrl, querySession.auth, undefined, "XML result")', INDEX_HTML)
+        self.assertIn("const products = parseProductDocuments(xmlText);", INDEX_HTML)
         self.assertNotIn("buildObjectXmlExportUrl", INDEX_HTML)
         self.assertNotIn("for (const [index, product] of matchingProducts.entries())", INDEX_HTML)
 
     def test_command_generation_uses_compact_job_or_explicit_file_list(self):
         self.assertIn("function buildScriptJob(selectedFiles)", INDEX_HTML)
         self.assertIn('download: commandDownloadMode,', INDEX_HTML)
-        self.assertIn("if (querySession.deselected.size)", INDEX_HTML)
+        self.assertIn("querySession.deselected.size || (querySession.maxFiles && querySession.maxFiles <= ID_LOOKUP_LIMIT)", INDEX_HTML)
         self.assertIn("job.files = selectedFiles.map((file) => file.url);", INDEX_HTML)
         self.assertIn("job.max_files = querySession.maxFiles;", INDEX_HTML)
         self.assertIn("function buildPythonDownloadScript(job)", INDEX_HTML)

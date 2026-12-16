@@ -20,6 +20,7 @@ import hashlib
 import http.client
 import io
 import json
+import math
 import os
 import re
 import socket
@@ -34,6 +35,8 @@ DSS_HOST = "euclidsoc.esac.esa.int"
 BASE_DSS_URL = "https://" + DSS_HOST + "/"
 PRODUCT_ID_FIELD = "Header.ProductId.LimitedString"
 DATA_FILE_NAME_FIELD = "Data.DataStorage.DataContainer.FileName"
+# 25 LimitedString identifiers (up to 296 characters each) normally fit in an 8 KiB request.
+ID_LOOKUP_LIMIT = 25
 # EAS rejects an empty search statement, so "match everything" needs a filter.
 MATCH_ALL_CONDITION = (PRODUCT_ID_FIELD + "!", '""')
 TRUSTED_HOST_RE = re.compile(
@@ -65,6 +68,10 @@ class EasAuthError(EasError):
 
 class EasTransientError(EasError):
     """A temporary HTTP or network failure exhausted safe read retries."""
+
+
+class EasJobError(EasError):
+    """EAS explicitly rejected a query or reported a failed job."""
 
 
 # ── Query construction ───────────────────────────────────────────────────────
@@ -160,8 +167,8 @@ class EasSession(object):
             self.connections_opened += 1
         return self._connection
 
-    def open(self, url, headers=None, retry_transient=True):
-        """Send a GET and return the response; the caller must read it completely."""
+    def open(self, url, headers=None):
+        """Make one GET. The caller controls retries and must consume the response."""
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname or ""
         try:
@@ -178,47 +185,49 @@ class EasSession(object):
         request_headers = {"Authorization": self._authorization, "Accept-Encoding": "identity"}
         request_headers.update(headers or {})
 
-        last_error = None
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            connection = self._connect(parts.netloc)
-            try:
-                connection.request("GET", target, headers=request_headers)
-                response = connection.getresponse()
-            except ssl.SSLCertVerificationError as error:
-                self.close()
-                raise EasError(
-                    "TLS certificate for %s could not be verified (%s). Install the CA bundle or rerun with --insecure."
-                    % (host, error.verify_message)
-                )
-            except (http.client.HTTPException, OSError) as error:
-                last_error = error
-                self.close()
-                if not retry_transient:
-                    raise EasTransientError("Temporary network error requesting %s: %s" % (host, error)) from error
-                if attempt > 1:
-                    self._sleep(RETRY_DELAY * (attempt - 1))
-                continue
+        connection = self._connect(parts.netloc)
+        try:
+            connection.request("GET", target, headers=request_headers)
+            response = connection.getresponse()
             if response.status in (401, 403):
-                detail = response.read(300).decode("utf-8", "replace").strip()
+                try:
+                    detail = response.read(300).decode("utf-8", "replace").strip()
+                except (http.client.HTTPException, OSError):
+                    detail = ""
                 self.close()
                 raise EasAuthError("HTTP %d from %s: authorization refused. %s" % (response.status, host, detail))
-            if response.status >= 500 or response.status == 429:
+            if response.status >= 500 or response.status in (408, 429):
                 response.read()
-                last_error = EasTransientError("HTTP %d from %s" % (response.status, host))
-                if not retry_transient:
-                    self.close()
-                    raise last_error
-                self._sleep(RETRY_DELAY * attempt)
-                continue
+                raise EasTransientError("HTTP %d from %s" % (response.status, host))
             return response
-        raise EasTransientError("Request to %s failed after %d attempts: %s" % (host, MAX_ATTEMPTS, last_error))
+        except ssl.SSLCertVerificationError as error:
+            self.close()
+            raise EasError(
+                "TLS certificate for %s could not be verified (%s). Install the CA bundle or rerun with --insecure."
+                % (host, error.verify_message)
+            ) from error
+        except (http.client.HTTPException, OSError) as error:
+            self.close()
+            raise EasTransientError("Temporary network error requesting %s: %s" % (host, error)) from error
 
     def read_text(self, url, retry_transient=True):
-        response = self.open(url, retry_transient=retry_transient)
-        body = response.read().decode("utf-8", "replace")
-        if response.status != 200:
-            raise EasError("HTTP %d from %s: %s" % (response.status, url.split("?", 1)[0], body[:300].strip()))
-        return body
+        """Retry safe reads, including truncated bodies, with a single attempt budget."""
+        attempts = MAX_ATTEMPTS if retry_transient else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                response = self.open(url)
+                body = response.read().decode("utf-8-sig", "replace")
+            except (EasTransientError, http.client.HTTPException, OSError) as error:
+                if not isinstance(error, EasTransientError):
+                    self.close()
+                if attempt == attempts:
+                    raise EasTransientError("EAS request failed after %d attempt(s): %s" % (attempts, error)) from error
+                self._sleep(RETRY_DELAY * attempt)
+                continue
+            if response.status != 200:
+                error_type = EasJobError if response.status == 400 else EasError
+                raise error_type("HTTP %d from %s: %s" % (response.status, url.split("?", 1)[0], body[:300].strip()))
+            return body
 
 
 # ── Asynchronous REST jobs ───────────────────────────────────────────────────
@@ -238,70 +247,119 @@ def parse_job(text):
     return payload if isinstance(payload, dict) and "status" in payload else None
 
 
+def validate_result(text):
+    """Do not mistake a login page or another job state for an empty CSV."""
+    if re.match(r"\s*(?:<!doctype\s+html|<html[\s>])", text, re.I):
+        raise EasError("EAS returned an HTML page instead of data. Check your login and project permissions.")
+    if text.lstrip().startswith(("{", "[")):
+        raise EasError("EAS returned unexpected job information instead of data. Polling stopped.")
+    return text
+
+
 def run_rest_job(session, url, poll_interval=2.0, max_interval=15.0, timeout=3600, log=print, sleep=None):
     """Submit an async job, poll with backoff, and return the finished result text."""
     sleep = sleep or (lambda seconds: time.sleep(seconds))
+    if not math.isfinite(poll_interval) or poll_interval <= 0 or timeout <= 0:
+        raise EasError("The poll interval and job timeout must be positive.")
+    started = time.monotonic()
     # Starting an async query is not safe to retry: a lost response may still
     # leave a server-side job running. Poll/result GETs can be retried safely.
     text = session.read_text(url, retry_transient=False)
     job = parse_job(text)
     if job is None:
-        return text
+        return validate_result(text)
 
-    started = time.time()
     interval = poll_interval
     missing_job_retries = 0
     polls = 0
+    poll_url = None
     while True:
-        status = str(job.get("status", ""))
+        status = str(job.get("status", "")).strip().upper()
         if status == "FINISHED":
-            return session.read_text(job["url"])
+            if not job.get("url"):
+                raise EasError("EAS returned no result URL.")
+            result_url = urllib.parse.urljoin(poll_url or url, job["url"])
+            return validate_result(session.read_text(result_url))
         if status == "ERROR":
             detail = {key: value for key, value in job.items() if key not in ("status", "url")}
-            if "No such job_id" in str(detail) and missing_job_retries < 3:
-                missing_job_retries += 1
-            else:
-                raise EasError("EAS job failed: %s" % (detail or "no details returned"))
-        if "url" not in job:
-            raise EasError("EAS job response has no polling URL: %s" % text[:200])
-        if time.time() - started > timeout:
-            raise EasError("EAS job still %s after %d s. Narrow the query or raise --job_timeout." % (status, timeout))
+            if not poll_url or "no such job_id" not in str(detail).lower() or missing_job_retries >= 3:
+                raise EasJobError("EAS job failed: %s" % (detail or "no details returned"))
+            missing_job_retries += 1
+        elif status in ("RUNNING", "PENDING", "QUEUED", "SUBMITTED"):
+            missing_job_retries = 0
+            if job.get("url"):
+                poll_url = urllib.parse.urljoin(poll_url or url, job["url"])
+        else:
+            raise EasError("Unexpected EAS job status %r. Polling stopped." % status)
+        if not poll_url:
+            raise EasError("EAS job response has no polling URL.")
+        elapsed = time.monotonic() - started
+        if elapsed + interval > timeout:
+            raise EasError("EAS job still %s. Next poll would exceed --job_timeout (%d s)." % (status, timeout))
 
         sleep(interval)
         interval = min(interval * 1.5, max_interval)
         polls += 1
-        log("  job %s (poll %d)" % (status.lower() or "pending", polls))
-        text = session.read_text(job["url"])
-        next_job = parse_job(text)
-        if next_job is None:
-            return text
-        job = next_job
+        text = session.read_text(poll_url)
+        job = parse_job(text)
+        if job is None:
+            return validate_result(text)
+        log("  job %s (poll %d, %.0fs elapsed)" % (job["status"], polls, time.monotonic() - started))
 
 
 # ── Result parsing ───────────────────────────────────────────────────────────
 
 
+def parse_product_ids(csv_text, maximum):
+    """Return the first distinct IDs in order and the total number of matches."""
+    ids, selected = set(), []
+    for row in csv.reader(io.StringIO(csv_text, newline=""), strict=True):
+        if not row:
+            continue
+        product_id = row[0].strip()
+        if len(row) != 1 or re.search(r"[<>{}]", product_id):
+            raise EasError("EAS returned an invalid product ID list.")
+        if not ids and re.fullmatch(r"(?:.*\.)?productid(?:\.limitedstring)?|limitedstring", product_id, re.I):
+            continue
+        if product_id and product_id not in ids:
+            ids.add(product_id)
+            if len(selected) < maximum:
+                selected.append(product_id)
+    return selected, len(ids)
+
+
+def product_id_query(ids):
+    """Build an exact ID or includes(...) filter from unambiguous product IDs."""
+    if not ids or any(re.search(r"[,&()*\s]", value) for value in ids):
+        raise EasError("Cannot filter by these product IDs. Narrow the query using an indexed field.")
+    value = ids[0] if len(ids) == 1 else "includes(%s)" % ",".join(ids)
+    return "%s=%s" % (PRODUCT_ID_FIELD, value)
+
+
 def parse_file_listing(csv_text):
     """Parse the ProductId,FileName CSV from a fields= job into unique file entries."""
-    rows = list(csv.reader(io.StringIO(csv_text)))
-    if not rows:
-        return []
-    header = [cell.strip().lower() for cell in rows[0]]
-    has_header = any("filename" in cell or "productid" in cell or "limitedstring" in cell for cell in header)
-    if has_header:
-        name_index = next((i for i, cell in enumerate(header) if "filename" in cell), 1)
-        id_index = next((i for i, cell in enumerate(header) if "productid" in cell or "limitedstring" in cell), 0)
-        rows = rows[1:]
-    else:
-        name_index, id_index = 1, 0
+    name_index, id_index = 1, 0
+    first_row = True
     files, seen = [], set()
-    for row in rows:
-        if len(row) <= name_index or not row[name_index].strip():
+    for row in csv.reader(io.StringIO(csv_text, newline=""), strict=True):
+        if not any(cell.strip() for cell in row):
             continue
+        if first_row:
+            first_row = False
+            header = [cell.strip().lower().split(".")[-1] for cell in row]
+            id_column = next((i for i, key in enumerate(header) if key in ("productid", "limitedstring")), None)
+            if "filename" in header or id_column is not None:
+                if "filename" not in header:
+                    raise EasError("EAS returned a file listing without a file name column.")
+                name_index, id_index = header.index("filename"), id_column
+                continue
+        if len(row) <= name_index:
+            raise EasError("EAS returned a file listing without a file name column.")
         name = row[name_index].strip()
-        if name not in seen:
+        if name and name not in seen:
             seen.add(name)
-            files.append({"product_id": row[id_index].strip() if len(row) > id_index else "", "name": name})
+            product_id = row[id_index].strip() if id_index is not None and id_index < len(row) else ""
+            files.append({"product_id": product_id, "name": name})
     return files
 
 
@@ -327,9 +385,11 @@ def split_product_documents(text):
     return documents
 
 
-def describe_product(document):
+def describe_product(document, primary_only=False):
     """Return product type, product ID and file entries (name, md5) for one product XML."""
     root = etree.fromstring(document)
+    # Some products, including VIS frames, also refer to background, PSF and parameter files.
+    primary = set(root.findall("./{*}Data/{*}DataStorage/{*}DataContainer")) if primary_only else set()
     product_type = product_id = None
     files = []
     for element in root.iter():
@@ -338,7 +398,9 @@ def describe_product(document):
         if name == "ProductType" and text and not product_type:
             product_type = text
         elif name == "ProductId" and not product_id:
-            product_id = text or " ".join(t.strip() for t in element.itertext() if t.strip()).split(" ")[0]
+            product_id = text or element.findtext("{*}LimitedString", "").strip() or "".join(element.itertext()).strip()
+        if primary and element not in primary:
+            continue
         for child in element:
             if _local(child.tag) == "FileName" and (child.text or "").strip():
                 files.append(
@@ -424,9 +486,11 @@ def download_file(session, url, directory, expected_md5=None, dssget=False):
         if expected_length is not None and written != int(expected_length):
             session.close()
             raise EasError("Incomplete download of %s: %d of %s bytes" % (url, written, expected_length))
-        os.replace(part_path, final_path)
-        if expected_md5 and _md5_of(final_path) != expected_md5:
+        if expected_md5 and _md5_of(part_path) != expected_md5.lower():
+            # An invalid download must not become an existing file that is skipped on the next run.
+            os.remove(part_path)
             return "checksum"
+        os.replace(part_path, final_path)
         return "downloaded"
     return "failed"
 
@@ -446,7 +510,8 @@ def download_files(session, entries, directory, dssget=False, log=print, sleep=N
                 raise
             except EasError as error:
                 log("  attempt %d/%d failed: %s" % (attempt, MAX_ATTEMPTS, error))
-                sleep(RETRY_DELAY * attempt)
+                if attempt < MAX_ATTEMPTS:
+                    sleep(RETRY_DELAY * attempt)
         counts[status] += 1
         log("[%d/%d] %s %s" % (index, total, status, entry["url"].rsplit("/", 1)[-1]))
     return counts
@@ -491,40 +556,50 @@ def build_parser():
 
 def collect_files(session, args, log):
     """Run the REST query and return (data file entries, found product count)."""
-    want_xml = args.download in ("xml", "both")
-    if not want_xml:
+    def run(url):
+        return run_rest_job(session, url, args.poll_interval, timeout=args.job_timeout, log=log)
+
+    want_xml = args.download in ("xml", "both") and not args.list_only
+    query = args.query
+    product_count = None
+    selected = None
+    text = None
+    if not want_xml and 0 < args.max_files <= ID_LOOKUP_LIMIT:
+        log("Finding matching EAS product IDs for up to %d files..." % args.max_files)
+        id_url = build_rest_url(args.data_product, query, args.project, fields=PRODUCT_ID_FIELD)
+        selected, product_count = parse_product_ids(run(id_url), args.max_files)
+        if not selected:
+            return [], 0
+        # Skip the slow FileName projection. Read filenames from the selected products' XML.
+        query = product_id_query(selected)
+        log("Reading XML for %d of %d matching products..." % (len(selected), product_count))
+    elif not want_xml:
         log("Querying EAS for data file names (one async job)...")
         try:
-            text = run_rest_job(
-                session,
-                build_listing_url(args.data_product, args.query, args.project),
-                args.poll_interval,
-                timeout=args.job_timeout,
-                log=log,
-            )
-            if text.lstrip().startswith(("<", "{")):
-                raise EasError("the listing job returned XML or job status instead of file names")
+            text = run(build_listing_url(args.data_product, query, args.project))
+        except EasJobError as error:
+            if not re.search(r"\bfields\b|DataStorage|DataContainer|FileName", str(error), re.I):
+                raise
+            log("EAS rejected the file fields. Requesting XML for the same products.")
+        if text is not None and not text.lstrip().startswith("<"):
             files = parse_file_listing(text)
-            product_ids = set(item["product_id"] for item in files if item["product_id"])
+            product_ids = {item["product_id"] for item in files if item["product_id"]}
             return [{"url": dss_url(item["name"]), "md5": None} for item in files], len(product_ids) or len(files)
-        except (EasAuthError, EasTransientError):
-            raise
-        except EasError as error:
-            log("File-name lookup failed (%s); falling back to full metadata XML." % error)
 
-    log("Querying EAS for product metadata (one async job)...")
-    text = run_rest_job(
-        session,
-        build_metadata_url(args.data_product, args.query, args.project),
-        args.poll_interval,
-        timeout=args.job_timeout,
-        log=log,
-    )
+    if text is None:
+        metadata_url = build_metadata_url(args.data_product, query, args.project)
+        if selected and len(metadata_url) > 8000:
+            raise EasError("The selected IDs exceed the REST URL size. Reduce --max_files.")
+        if not selected:
+            log("Querying EAS for product metadata (one async job)...")
+        text = run(metadata_url)
     documents = split_product_documents(text)
     if want_xml:
         products = save_xml_products(documents, args.xml_output_dir, args.data_product, log)
     else:
-        products = [describe_product(document) for document in documents]
+        products = [describe_product(document, primary_only=True) for document in documents]
+        if selected and (not products or any(product["product_id"] not in selected for product in products)):
+            raise EasError("The returned XML did not match the requested product IDs.")
     seen, entries = set(), []
     for product in products:
         for item in product["files"]:
@@ -532,19 +607,26 @@ def collect_files(session, args, log):
             if url not in seen:
                 seen.add(url)
                 entries.append({"url": url, "md5": item["md5"] if item["method"].upper() == "MD5" else None})
-    return entries, len(products)
+    return entries, len(products) if product_count is None else product_count
 
 
 def main(argv=None, files=None, log=print):
     """Run the tool. `files` is an optional explicit list of DSS URLs that skips the data lookup."""
     args = build_parser().parse_args(argv)
+    if args.max_files < 0:
+        raise SystemExit("--max_files must be positive or zero for no limit.")
+    if args.list_only and log is print:
+        # Keep the output usable as a list of URLs, even when jobs need polling.
+        log = lambda message: print(message, file=sys.stderr)
+    checksums = {}
     if files is None and EMBEDDED_JOB:
         files = EMBEDDED_JOB.get("files")
+        checksums = EMBEDDED_JOB.get("checksums", {})
     if not args.data_product and (files is None or args.download in ("xml", "both")):
         raise SystemExit("--data_product is required.")
     username, password = resolve_credentials(args)
     session = EasSession(username, password, verify_ssl=not args.insecure)
-    want_xml = args.download in ("xml", "both")
+    want_xml = args.download in ("xml", "both") and not args.list_only
     want_data = args.download in ("data", "both")
 
     try:
@@ -552,7 +634,7 @@ def main(argv=None, files=None, log=print):
             entries, product_count = collect_files(session, args, log)
             log("Found %d product(s) and %d data file(s)" % (product_count, len(entries)))
         else:
-            entries = [{"url": url, "md5": None} for url in files]
+            entries = [{"url": url, "md5": checksums.get(url)} for url in files]
             if want_xml:
                 documents = split_product_documents(
                     run_rest_job(
@@ -585,7 +667,7 @@ def main(argv=None, files=None, log=print):
     except EasAuthError as error:
         print("Authentication failed: %s" % error, file=sys.stderr)
         return 2
-    except (EasError, ValueError, socket.timeout) as error:
+    except (EasError, ValueError, csv.Error, socket.timeout) as error:
         print("Error: %s" % error, file=sys.stderr)
         return 1
     finally:

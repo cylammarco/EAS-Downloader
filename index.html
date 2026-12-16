@@ -36,12 +36,6 @@
         color: var(--ink);
       }
 
-      .frame {
-        max-width: 980px;
-        margin: 0 auto;
-        padding: 2.6rem 1.2rem 2rem;
-      }
-
       .hero {
         display: grid;
         gap: 0.6rem;
@@ -92,6 +86,7 @@
 
       .field {
         display: grid;
+        min-width: 0;
         gap: 0.4rem;
       }
 
@@ -187,6 +182,7 @@
 
       .hint {
         margin: 0;
+        overflow-wrap: anywhere;
         color: var(--ink-soft);
         font-size: 0.92rem;
       }
@@ -213,6 +209,7 @@
 
       .status-box p {
         margin: 0;
+        overflow-wrap: anywhere;
         white-space: pre-wrap;
       }
 
@@ -231,6 +228,7 @@
 
       .command-header {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         gap: 0.75rem;
@@ -238,6 +236,7 @@
 
       .command-format {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         gap: 0.65rem;
         margin-top: 0.45rem;
@@ -368,6 +367,7 @@
       }
 
       .footnote {
+        overflow-wrap: anywhere;
         margin-top: 0.9rem;
         color: #5a6372;
         font-size: 0.86rem;
@@ -791,6 +791,7 @@
 
       .query-builder {
         grid-column: 1 / -1;
+        min-width: 0;
         border: 1px solid var(--line-subtle);
         border-radius: 12px;
         background: var(--surface-raised);
@@ -888,7 +889,7 @@
           scroll-behavior: auto !important;
           animation-duration: 0.01ms !important;
           animation-iteration-count: 1 !important;
-          transition-duration: 0.01ms !important;
+          transition: none !important;
         }
       }
     </style>
@@ -925,7 +926,7 @@
           <div class="grid">
             <div class="field">
               <label for="username">Username</label>
-              <input id="username" name="username" type="text" autocomplete="username" required />
+              <input id="username" type="text" autocomplete="off" required />
             </div>
 
             <div class="field">
@@ -933,9 +934,8 @@
               <div class="password-wrap">
                 <input
                   id="password"
-                  name="password"
                   type="password"
-                  autocomplete="current-password"
+                  autocomplete="off"
                   required
                 />
                 <button id="togglePassword" class="ghost-btn" type="button" aria-label="Show password">
@@ -1049,13 +1049,13 @@
 
           <p class="hint">
             Leave query empty to match all files. Otherwise use field/operator/value expressions joined by
-            <code>&amp;</code>. One asynchronous EAS REST job returns every matching file link, with no row limit.
-            Large matches can take longer because EAS prepares the full result before the page can list files. Add an indexed
-            condition to narrow it. Maximum Number of Files only trims the list afterwards.
+            <code>&amp;</code>. For 1–25 files, the page finds matching IDs first and reads filenames from XML for
+            the first matching products. Larger limits trim the full file listing. Leave the maximum blank for all files.
           </p>
 
           <div class="actions">
             <button id="submitBtn" class="primary-btn" type="submit">Run Query</button>
+            <button id="resumeQueryBtn" class="primary-btn" type="submit" hidden>Resume Query</button>
             <button id="stopQueryBtn" class="ghost-btn" type="button" disabled>Stop Query</button>
           </div>
         </form>
@@ -1129,8 +1129,8 @@
           <p id="commandDescription" class="hint">If you would like to download these selected files again, use the Python script below.</p>
           <pre id="commandOutput">Select files to generate a download command.</pre>
           <p class="hint">
-            All data files start selected; when all are selected the script repeats your query itself instead of listing
-            every file. Data selection does not change matching-product XML output. Set EAS_USERNAME first. The Python
+            All data files start selected. For small previews and manual selections the script uses the listed files
+            directly. For full selections it repeats the query. XML always covers all matching products. Set EAS_USERNAME first. The Python
             script prompts for a password unless EAS_PASSWORD is already set; curl prompts for shell downloads. No
             credentials are embedded in the generated command. The Python script
             is <a href="./download_eas_script.py" download>download_eas_script.py</a> with your query filled in.
@@ -1182,6 +1182,8 @@
       const MAX_TRANSIENT_READ_RETRIES = 3;
       const JOB_TIMEOUT_MS = 30 * 60 * 1000;
       const RESULT_PAGE_SIZE = 500;
+      // A LimitedString can be 296 characters. Keep an includes(...) filter inside an 8 KiB URL.
+      const ID_LOOKUP_LIMIT = 25;
       const BROWSER_ZIP_FILE_LIMIT = 25;
       const BROWSER_XML_PRODUCT_LIMIT = 2000;
       const MIN_CONTENT_WIDTH = 640;
@@ -1195,6 +1197,7 @@
 
       const form = document.getElementById("easForm");
       const submitBtn = document.getElementById("submitBtn");
+      const resumeQueryBtn = document.getElementById("resumeQueryBtn");
       const stopQueryBtn = document.getElementById("stopQueryBtn");
       const commandFormatPythonBtn = document.getElementById("commandFormatPythonBtn");
       const commandFormatShellBtn = document.getElementById("commandFormatShellBtn");
@@ -1246,6 +1249,7 @@
       let downloadInProgress = false;
       let queryInProgress = false;
       let activeQueryAbortController = null;
+      let interruptedQuery = null;
       let commandFormat = "python";
       let commandDownloadMode = "data";
       let copyableScript = "";
@@ -1288,9 +1292,14 @@
           maximumFilesInput,
           queryInput,
           togglePasswordBtn,
+          builderFilterInput,
+          builderFieldSelect,
+          builderOperatorSelect,
+          builderValueInput,
         ].forEach((input) => {
           input.disabled = disabled;
         });
+        updateBuilderSelection();
       }
 
       function updateDataProductDocLink() {
@@ -1303,8 +1312,8 @@
 
         const docPath = selectedOption.dataset.docPath || "";
         if (!docPath) {
-          dataProductDocLink.href = "#";
-          dataProductDocLink.textContent = "No data product card available";
+          dataProductDocLink.href = DOC_CARD_BASE_URL;
+          dataProductDocLink.textContent = "No product card available. Browse the DR1 documentation.";
           return;
         }
 
@@ -1373,15 +1382,15 @@
             return;
           }
 
-          const timer = setTimeout(resolve, ms);
-          signal?.addEventListener(
-            "abort",
-            () => {
-              clearTimeout(timer);
-              reject(createAbortError());
-            },
-            { once: true }
-          );
+          const onAbort = () => {
+            clearTimeout(timer);
+            reject(createAbortError());
+          };
+          const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          }, ms);
+          signal?.addEventListener("abort", onAbort, { once: true });
         });
       }
 
@@ -1461,35 +1470,27 @@
         return snippet ? `response: ${snippet}` : "No additional details returned by server.";
       }
 
-      function normalizeEasTargetUrl(url) {
-        const rawUrl = String(url || "").trim();
-        if (!rawUrl) {
+      function normalizeEasTargetUrl(url, base = EAS_REST_BASE_URL) {
+        const raw = String(url || "").trim();
+        if (!raw) {
           throw new Error("Server response contained an empty URL.");
         }
 
-        let parsed;
+        // Keep a REST node's host when it returns a relative poll or result URL.
+        let target;
         try {
-          // Preserve absolute URLs exactly as returned by EAS/async service.
-          parsed = new URL(rawUrl);
-        } catch (_invalidAbsoluteUrl) {
-          try {
-            // Resolve relative payloads safely:
-            // - '/REST/...' => against origin
-            // - 'REST?...'  => normalize to '/REST?...'
-            // - bare job id => '/REST/<job_id>'
-            if (rawUrl.startsWith("/")) {
-              parsed = new URL(rawUrl, `${EAS_REST_ORIGIN}/`);
-            } else if (rawUrl.startsWith("REST")) {
-              parsed = new URL(`/${rawUrl}`, `${EAS_REST_ORIGIN}/`);
-            } else {
-              parsed = new URL(rawUrl, `${EAS_REST_BASE_URL}/`);
-            }
-          } catch (_invalidRelativeUrl) {
-            throw new Error(`Server response contained an invalid URL: ${rawUrl}`);
-          }
+          const path = /^REST(?:[/?]|$)/.test(raw) ? `/${raw}` : raw;
+          const ref = /^[\w-]+$/.test(path) ? `/REST/${path}` : path;
+          target = new URL(ref, base);
+        } catch (_invalidUrlError) {
+          throw new Error("Server response contained an invalid URL.");
         }
-
-        return parsed.toString();
+        const allowed = target.origin === EAS_REST_ORIGIN || target.origin === DSS_ORIGIN ||
+          (target.protocol === "https:" && !target.port && EAS_REST_NODE_HOST_RE.test(target.hostname));
+        if (!allowed || target.username || target.password) {
+          throw new Error("EAS returned an unsupported server URL.");
+        }
+        return target.toString();
       }
 
       function parseUserQueryConditions(rawQuery) {
@@ -1545,34 +1546,27 @@
       }
 
       function buildEasRequestUrl(dataProduct, rawQuery, project, options = {}) {
-        const { fields = null, fileFormat = "TGZ" } = options;
+        const { fields = null } = options;
         const targetUrl = new URL(EAS_REST_BASE_URL);
-        appendUserQuery(targetUrl.searchParams, rawQuery);
         targetUrl.searchParams.set("class_name", dataProduct);
-        targetUrl.searchParams.set("make_asy", "True");
-        if (fileFormat) {
-          targetUrl.searchParams.set("file_format", fileFormat);
-        } else {
-          targetUrl.searchParams.delete("file_format");
-        }
+        appendUserQuery(targetUrl.searchParams, rawQuery);
         targetUrl.searchParams.set("PROJECT", project);
+        targetUrl.searchParams.set("make_asy", "True");
         if (fields) {
           targetUrl.searchParams.set("fields", fields);
-        } else {
-          targetUrl.searchParams.delete("fields");
         }
-        return targetUrl.toString();
+        // Keep the EAS expression delimiters as sent by the Python archive client.
+        return targetUrl.toString().replace(/%28/g, "(").replace(/%29/g, ")").replace(/%2C/g, ",").replace(/%3A/g, ":");
       }
 
       function buildDownloadableFileLookupUrl(dataProduct, rawQuery, project) {
         return buildEasRequestUrl(dataProduct, rawQuery, project, {
           fields: `${PRODUCT_ID_FIELD}:${DATA_FILE_NAME_FIELD}`,
-          fileFormat: null,
         });
       }
 
       function buildMetadataRequestUrl(dataProduct, rawQuery, project) {
-        return buildEasRequestUrl(dataProduct, rawQuery, project, { fileFormat: null });
+        return buildEasRequestUrl(dataProduct, rawQuery, project);
       }
 
       function parseMaximumFiles(value) {
@@ -1580,53 +1574,80 @@
         return text ? parsePositiveInteger(text, "Maximum number of files") : 0;
       }
 
+      function parseProductIds(csvText, maximumFiles) {
+        const ids = new Set();
+        const selected = [];
+        for (const row of parseCsvRows(csvText)) {
+          const id = row[0].trim();
+          if (row.length !== 1 || /[<>{}]/.test(id)) {
+            throw new Error("EAS returned an invalid product ID list.");
+          }
+          if (!ids.size && /^(?:.*\.)?productid(?:\.limitedstring)?$|^limitedstring$/i.test(id)) {
+            continue;
+          }
+          if (id && !ids.has(id)) {
+            ids.add(id);
+            if (selected.length < maximumFiles) {
+              selected.push(id);
+            }
+          }
+        }
+        return { selected, count: ids.size };
+      }
+
+      function productIdQuery(ids) {
+        // Only build an EAS expression from unambiguous IDs returned by the ID job.
+        if (!ids.length || ids.some((id) => /[,&()*\s]/.test(id))) {
+          throw new Error("Cannot filter by these product IDs. Narrow the query using an indexed field.");
+        }
+        return `${PRODUCT_ID_FIELD}=${ids.length === 1 ? ids[0] : `includes(${ids.join(",")})`}`;
+      }
+
       function parsePositiveInteger(value, label) {
         const parsedValue = Number(value);
-        if (!Number.isInteger(parsedValue) || parsedValue < 1) {
+        if (!Number.isSafeInteger(parsedValue) || parsedValue < 1) {
           throw new Error(`${label} must be a whole number greater than zero.`);
         }
         return parsedValue;
       }
 
-      function parseCsvRows(text) {
-        const rows = [];
+      // Yield each CSV row as it is read. Large releases need only one copy of the result text.
+      function* parseCsvRows(text) {
         let row = [];
-        let value = "";
         let quoted = false;
-
-        for (let index = 0; index < text.length; index += 1) {
-          const character = text[index];
-
-          if (character === '"') {
+        let start = 0;
+        for (let index = 0; index <= text.length; index += 1) {
+          const c = text[index];
+          if (c === '"') {
             if (quoted && text[index + 1] === '"') {
-              value += '"';
               index += 1;
             } else {
               quoted = !quoted;
             }
-          } else if (character === "," && !quoted) {
-            row.push(value);
-            value = "";
-          } else if ((character === "\n" || character === "\r") && !quoted) {
-            if (character === "\r" && text[index + 1] === "\n") {
-              index += 1;
-            }
-            row.push(value);
-            if (row.some((field) => field.length > 0)) {
-              rows.push(row);
+            continue;
+          }
+          if (quoted || (index < text.length && c !== "," && c !== "\r" && c !== "\n")) {
+            continue;
+          }
+          let value = text.slice(start, index).trim();
+          if (value.startsWith('"') && value.endsWith('"')) {
+            value = value.slice(1, -1).replace(/""/g, '"');
+          }
+          row.push(value);
+          if (c !== ",") {
+            if (row.some(Boolean)) {
+              yield row;
             }
             row = [];
-            value = "";
-          } else {
-            value += character;
+            if (c === "\r" && text[index + 1] === "\n") {
+              index += 1;
+            }
           }
+          start = index + 1;
         }
-
-        row.push(value);
-        if (row.some((field) => field.length > 0)) {
-          rows.push(row);
+        if (quoted) {
+          throw new Error("EAS returned an incomplete CSV row.");
         }
-        return rows;
       }
 
       function buildDssDownloadUrl(fileName) {
@@ -1635,65 +1656,76 @@
           throw new Error("EAS returned an empty data file name.");
         }
 
-        let url;
-        try {
-          url = new URL(normalizedFileName);
-        } catch (_notAbsoluteUrl) {
-          url = new URL(normalizedFileName.replace(/^\/+/, ""), `${DSS_ORIGIN}/`);
-        }
-
-        const dssHost = new URL(DSS_ORIGIN).hostname;
-        if (url.protocol !== "https:" || url.hostname !== dssHost) {
-          throw new Error(`EAS returned an unsupported DSS file URL: ${normalizedFileName}`);
+        const url = new URL(normalizedFileName.replace(/^\/+/, ""), `${DSS_ORIGIN}/`);
+        if (url.origin !== DSS_ORIGIN || url.username || url.password) {
+          throw new Error("EAS returned an unsupported DSS file URL.");
         }
         return url.toString();
       }
 
       function extractDownloadableFiles(csvText) {
-        const rows = parseCsvRows(csvText);
-        if (!rows.length) {
-          return [];
-        }
-
-        const header = rows[0].map((field) => String(field || "").trim());
-        const productIdColumn = header.findIndex((field) => /productid|limitedstring/i.test(field));
-        const fileNameColumn = header.findIndex((field) => /datacontainer\.filename|filename/i.test(field));
-        const hasHeader = productIdColumn !== -1 || fileNameColumn !== -1;
-        const dataRows = hasHeader ? rows.slice(1) : rows;
-        const productIdIndex = productIdColumn === -1 ? 0 : productIdColumn;
-        const fileNameIndex = fileNameColumn === -1 ? 1 : fileNameColumn;
+        let productIdIndex = 0;
+        let fileNameIndex = 1;
+        let firstRow = true;
         const seen = new Set();
-
-        return dataRows.reduce((files, row) => {
-          const fileName = String(row[fileNameIndex] || "").trim();
-          if (!fileName) {
-            return files;
+        const files = [];
+        for (const row of parseCsvRows(csvText)) {
+          if (firstRow) {
+            firstRow = false;
+            const id = row.findIndex(field => /(?:^|\.)productid(?:\.limitedstring)?$|^limitedstring$/i.test(field));
+            const name = row.findIndex(field => /(?:^|\.)filename$/i.test(field));
+            if (id !== -1 || name !== -1) {
+              if (name === -1) {
+                throw new Error("EAS returned a file listing without a file name column.");
+              }
+              productIdIndex = id;
+              fileNameIndex = name;
+              continue;
+            }
           }
-
+          if (row.length <= fileNameIndex) {
+            throw new Error("EAS returned a file listing without a file name column.");
+          }
+          const fileName = row[fileNameIndex].trim();
+          if (!fileName) {
+            continue;
+          }
           const url = buildDssDownloadUrl(fileName);
           if (!seen.has(url)) {
             seen.add(url);
-            files.push({
-              productId: String(row[productIdIndex] || "").trim(),
-              fileName,
-              url,
-            });
+            files.push({ productId: row[productIdIndex]?.trim() || "", fileName, url });
           }
-          return files;
-        }, []);
+        }
+        return files;
       }
 
-      function describeProductElement(element) {
-        const firstText = (name) => element.getElementsByTagNameNS("*", name)[0]?.textContent.trim() || "";
-        const files = Array.from(element.getElementsByTagNameNS("*", "FileName"), (node) => node.textContent.trim()).filter(Boolean);
-        return {
-          productId: firstText("ProductId"),
-          xml: new XMLSerializer().serializeToString(element),
-          files,
-        };
+      function describeProductElement(element, exportXml) {
+        const id = element.getElementsByTagNameNS("*", "ProductId")[0];
+        const productId = (id?.getElementsByTagNameNS("*", "LimitedString")[0] || id)?.textContent.trim() || "";
+        if (exportXml) {
+          return { productId, xml: new XMLSerializer().serializeToString(element) };
+        }
+        // VIS XML includes ancillary files such as the PSF and background before the main frame.
+        const names = Array.from(element.getElementsByTagNameNS("*", "FileName"));
+        const primary = names.filter((node) =>
+          node.parentElement?.localName === "DataContainer" &&
+          node.parentElement.parentElement?.localName === "DataStorage" &&
+          node.parentElement.parentElement.parentElement?.localName === "Data"
+        );
+        const files = [];
+        for (const node of primary.length ? primary : names) {
+          const fileName = node.textContent.trim();
+          if (fileName) {
+            const method = node.parentElement.getAttribute("checksumMethod") || "MD5";
+            const value = node.parentElement.getAttribute("checksumValue") || "";
+            const md5 = /^md5$/i.test(method) && /^[a-f0-9]{32}$/i.test(value) ? value.toLowerCase() : "";
+            files.push({ fileName, md5 });
+          }
+        }
+        return { productId, files };
       }
 
-      function parseProductDocuments(text) {
+      function parseProductDocuments(text, exportXml = true) {
         const products = [];
         String(text || "").split(/<\?xml[^>]*\?>/).forEach((segment) => {
           const trimmed = segment.trim();
@@ -1705,7 +1737,7 @@
             throw new Error("Could not parse the XML returned by EAS.");
           }
           Array.from(parsed.documentElement.children).forEach((element) => {
-            products.push(describeProductElement(element));
+            products.push(describeProductElement(element, exportXml));
           });
         });
         return products;
@@ -1714,11 +1746,11 @@
       function filesFromProducts(products) {
         const seen = new Set();
         return products.reduce((files, product) => {
-          product.files.forEach((fileName) => {
+          product.files.forEach(({ fileName, md5 }) => {
             const url = buildDssDownloadUrl(fileName);
             if (!seen.has(url)) {
               seen.add(url);
-              files.push({ productId: product.productId, fileName: fileName.split("/").pop(), url });
+              files.push({ productId: product.productId, fileName: fileName.split("/").pop(), url, md5 });
             }
           });
           return files;
@@ -1726,8 +1758,81 @@
       }
 
       function countDistinctProducts(files) {
-        const ids = new Set(files.map((file) => file.productId).filter(Boolean));
+        const ids = new Set();
+        for (const file of files) {
+          if (file.productId) {
+            ids.add(file.productId);
+          }
+        }
         return ids.size || files.length;
+      }
+
+      async function queryFiles(dataProduct, query, project, maximumFiles, auth, signal, progress) {
+        const run = (url, label) => {
+          throwIfAborted(signal);
+          if (progress.job?.requestUrl !== url) {
+            progress.job = { requestUrl: url };
+            progress.jobCount += 1;
+          }
+          return runAsyncEasRequest(url, auth, label, signal, progress.job);
+        };
+
+        let productCount;
+        let files;
+        if (maximumFiles && maximumFiles <= ID_LOOKUP_LIMIT) {
+          if (!progress.preview) {
+            const idText = await run(
+              buildEasRequestUrl(dataProduct, query, project, { fields: PRODUCT_ID_FIELD }),
+              `Finding matching product IDs for up to ${maximumFiles} files`
+            );
+            progress.preview = parseProductIds(idText, maximumFiles);
+          }
+          const { selected, count } = progress.preview;
+          productCount = count;
+          if (!productCount) {
+            return { files: [], productCount, jobCount: progress.jobCount, capped: false };
+          }
+
+          // The nested FileName projection can take minutes even for ten IDs. Like Harvester,
+          // read FileName locally from XML, but only request metadata for the selected IDs.
+          const metadataUrl = buildMetadataRequestUrl(dataProduct, productIdQuery(selected), project);
+          if (metadataUrl.length > 8000) {
+            throw new Error("The selected IDs exceed the REST URL size. Reduce Maximum Number of Files.");
+          }
+          const xml = await run(metadataUrl, `Reading XML for ${selected.length} of ${productCount} matching products`);
+          const products = parseProductDocuments(xml, false);
+          if (!products.length || products.some(product => !selected.includes(product.productId))) {
+            throw new Error("The returned XML did not match the requested product IDs.");
+          }
+          files = filesFromProducts(products);
+        } else {
+          let text;
+          if (!progress.xmlFallback) {
+            try {
+              text = await run(buildDownloadableFileLookupUrl(dataProduct, query, project), "File listing");
+            } catch (error) {
+              // A timeout, transport failure or invalid job status must never launch another job.
+              if (!(error instanceof EasJobError || error.status === 400) ||
+                  !/\bfields\b|DataStorage|DataContainer|FileName/i.test(error.message)) {
+                throw error;
+              }
+              progress.xmlFallback = true;
+            }
+          }
+          if (progress.xmlFallback) {
+            text = await run(buildMetadataRequestUrl(dataProduct, query, project), "Reading product metadata");
+          }
+          files = /^\s*</.test(text)
+            ? filesFromProducts(parseProductDocuments(text, false))
+            : extractDownloadableFiles(text);
+        }
+        const capped = maximumFiles > 0 && (files.length > maximumFiles || productCount > maximumFiles);
+        return {
+          files: maximumFiles ? files.slice(0, maximumFiles) : files,
+          productCount: productCount ?? countDistinctProducts(files),
+          jobCount: progress.jobCount,
+          capped,
+        };
       }
 
       function clearQueryResults() {
@@ -1735,6 +1840,13 @@
           return;
         }
         querySession = null;
+        if (interruptedQuery) {
+          updateError("");
+          updateStatus("Waiting for input.");
+        }
+        interruptedQuery = null;
+        resumeQueryBtn.hidden = true;
+        submitBtn.textContent = "Run Query";
         downloadPanel.hidden = true;
         downloadList.replaceChildren();
         downloadSummary.textContent = "";
@@ -1757,6 +1869,9 @@
       function getSelectedFiles() {
         if (!querySession) {
           return [];
+        }
+        if (!querySession.deselected.size) {
+          return querySession.files;
         }
         return querySession.files.filter((_file, index) => !querySession.deselected.has(index));
       }
@@ -1807,8 +1922,12 @@
           download: commandDownloadMode,
         };
         if (commandDownloadMode !== "xml") {
-          if (querySession.deselected.size) {
+          if (querySession.deselected.size || (querySession.maxFiles && querySession.maxFiles <= ID_LOOKUP_LIMIT)) {
             job.files = selectedFiles.map((file) => file.url);
+            const checksums = selectedFiles.filter((file) => file.md5);
+            if (checksums.length) {
+              job.checksums = Object.fromEntries(checksums.map((file) => [file.url, file.md5]));
+            }
           } else if (querySession.maxFiles) {
             job.max_files = querySession.maxFiles;
           }
@@ -2037,16 +2156,15 @@
         queryProject.textContent = session.project;
         queryJobCount.textContent = String(session.jobCount);
 
-        const capNote = session.capped ? ` List trimmed to the first ${session.maxFiles} files.` : "";
+        const capNote = session.capped ? ` Showing up to ${session.maxFiles} files.` : "";
         if (session.stopped) {
           downloadSummary.textContent = "Query stopped. Partial results and generated script kept.";
         } else if (!queryComplete) {
           downloadSummary.textContent = "Waiting for EAS to finish the query job...";
         } else {
           downloadSummary.textContent =
-            `EAS returned ${resultCount} downloadable file${resultCount === 1 ? "" : "s"} for ` +
-            `${session.productCount} matching product${session.productCount === 1 ? "" : "s"} ` +
-            `using ${session.jobCount} EAS job${session.jobCount === 1 ? "" : "s"}. All files selected.${capNote}`;
+            `${session.productCount} matching product${session.productCount === 1 ? "" : "s"}.${capNote} ` +
+            `${resultCount} downloadable file${resultCount === 1 ? "" : "s"} selected.`;
         }
 
         renderResultRows(session);
@@ -2129,13 +2247,11 @@
         let response = await requestThroughProxy(targetUrl);
         let responseText = response.ok ? "" : await response.text();
 
-        if (!response.ok && response.status === 403 && /target url not allowed/i.test(responseText)) {
+        const blockedTarget = /target url (?:not allowed|allowlist blocked)/i;
+        if (response.status === 403 && blockedTarget.test(responseText)) {
           const fallbackUrl = buildCanonicalRestFallbackUrl(targetUrl);
           if (fallbackUrl && fallbackUrl !== targetUrl) {
-            console.warn("Proxy blocked EAS node host URL; retrying via canonical EAS REST host", {
-              originalTargetUrl: targetUrl,
-              fallbackUrl,
-            });
+            console.warn("Proxy blocked EAS node host. Retrying via the canonical EAS REST host.");
             targetUrl = fallbackUrl;
             response = await requestThroughProxy(targetUrl);
             responseText = response.ok ? "" : await response.text();
@@ -2148,7 +2264,7 @@
 
           if (response.status === 403 && /origin not allowed/i.test(text)) {
             throw new ProxyRequestError(
-              `Proxy rejected this page origin (${window.location.origin}) for target URL ${targetUrl}. Use GitHub Pages or serve locally from http://localhost, http://127.0.0.1, or IPv6 loopback after deploying current proxy-worker.js.`,
+              `Proxy rejected this page origin (${window.location.origin}). Use GitHub Pages or serve locally from http://localhost, http://127.0.0.1, or IPv6 loopback after deploying current proxy-worker.js.`,
               response.status
             );
           }
@@ -2157,16 +2273,16 @@
             throw new ProxyRequestError("EAS authentication failed (invalid username/password). Check your EAS credentials.", response.status);
           }
 
-          if (response.status === 403 && /target url not allowed/i.test(text)) {
+          if (response.status === 403 && blockedTarget.test(text)) {
             throw new ProxyRequestError(
-              `Deployed proxy Worker blocked ${getTargetHostname(targetUrl)}. Deploy proxy-worker.js containing that host allowlist. Target: ${targetUrl}`,
+              `Deployed proxy Worker blocked ${getTargetHostname(targetUrl)}. Deploy proxy-worker.js containing that host allowlist.`,
               response.status
             );
           }
 
           if (response.status === 403) {
             throw new ProxyRequestError(
-              `Proxy request was forbidden (403) for target URL ${targetUrl}. Check proxy target-URL allowlist and EAS permissions for this query/project. Origin: ${window.location.origin}. Response: ${snippet || response.statusText}`,
+              `Proxy request was forbidden (403) for ${getTargetHostname(targetUrl)}. Check EAS credentials and project permissions. ${snippet || response.statusText}`,
               response.status
             );
           }
@@ -2224,105 +2340,108 @@
         return fetchViaProxy(url, authHeaderValue, "blob", signal);
       }
 
-      async function runAsyncEasRequest(requestUrl, authHeaderValue, statusPrefix, signal) {
+      class EasJobError extends Error {}
+
+      function validateEasResult(text) {
+        if (/^\s*(?:<!doctype\s+html|<html[\s>])/i.test(text)) {
+          throw new Error("EAS returned an HTML page instead of data. Check your login and project permissions.");
+        }
+        if (/^\s*[\[{]/.test(text)) {
+          throw new Error("The finished EAS job returned another status instead of data. Polling stopped.");
+        }
+        return text;
+      }
+
+      async function runAsyncEasRequest(requestUrl, authHeaderValue, statusPrefix, signal, job = {}) {
         throwIfAborted(signal);
-        const initialText = await fetchText(requestUrl, authHeaderValue, signal);
-        const initialPayload = parseResponsePayload(initialText);
-
-        if (!initialPayload.url) {
-          throw new Error("Could not read job URL from server response.");
-        }
-
-        let jobUrl = normalizeEasTargetUrl(initialPayload.url);
-        let finalUrl = jobUrl;
-        let attempts = 0;
-        let missingJobIdRetries = 0;
-        let finished = false;
-        const MAX_MISSING_JOB_RETRIES = 8;
         const startedAt = Date.now();
+        const controller = new AbortController();
+        const stop = () => controller.abort();
+        signal?.addEventListener("abort", stop, { once: true });
+        const timer = setTimeout(stop, JOB_TIMEOUT_MS);
         let pollIntervalMs = POLL_INTERVAL_MS;
-
-        console.info("EAS async job started", {
-          requestUrl,
-          initialJobUrl: jobUrl,
-          initialPayload,
-        });
-
-        while (Date.now() - startedAt < JOB_TIMEOUT_MS) {
-          attempts += 1;
-          await delay(pollIntervalMs, signal);
-          pollIntervalMs = Math.min(pollIntervalMs * 1.5, MAX_POLL_INTERVAL_MS);
-
-          const pollText = await fetchTextWithTransientRetry(
-            jobUrl,
-            authHeaderValue,
-            signal,
-            `${statusPrefix}: poll ${attempts}`
+        let attempts = 0;
+        let missingJobRetries = 0;
+        let jobUrl = job.pollUrl;
+        job.canResume = false;
+        const readResult = async () => {
+          const result = await fetchTextWithTransientRetry(
+            job.resultUrl, authHeaderValue, controller.signal, `${statusPrefix} result`
           );
-          const pollPayload = parseResponsePayload(pollText);
-          const status = pollPayload.status || "UNKNOWN";
+          return validateEasResult(result);
+        };
 
-          if (pollPayload.url) {
-            const normalizedPollUrl = normalizeEasTargetUrl(pollPayload.url);
-            if (normalizedPollUrl !== jobUrl) {
-              console.info("EAS async poll URL updated", {
-                status,
-                from: jobUrl,
-                to: normalizedPollUrl,
-              });
-            }
-            finalUrl = normalizedPollUrl;
-            jobUrl = normalizedPollUrl;
+        try {
+          if (job.resultUrl) {
+            updateStatus(`${statusPrefix}: resuming result retrieval…`);
+            return await readResult();
           }
-
-          updateStatus(`${statusPrefix}: poll ${attempts}: ${status}`);
-
-          if (status === "FINISHED") {
-            finished = true;
-            break;
-          }
-
-          if (status === "ERROR") {
-            const asyncErrorDetail = describeAsyncJobError(pollPayload, pollText);
-
-            if (/No such job_id/i.test(asyncErrorDetail) && missingJobIdRetries < MAX_MISSING_JOB_RETRIES) {
-              missingJobIdRetries += 1;
-              const backoffMs = Math.min(1000 * missingJobIdRetries, 5000);
-              console.warn("EAS async job not yet visible, retrying poll", {
-                missingJobIdRetries,
-                maxRetries: MAX_MISSING_JOB_RETRIES,
-                backoffMs,
-                jobUrl,
-                asyncErrorDetail,
-              });
-              updateStatus(
-                `${statusPrefix}: poll ${attempts}: ERROR (job id not ready, retry ${missingJobIdRetries}/${MAX_MISSING_JOB_RETRIES})`
-              );
-              await delay(backoffMs, signal);
-              continue;
+          updateStatus(jobUrl ? `${statusPrefix}: resuming polling…` : `${statusPrefix}: submitting to EAS…`);
+          // A lost response can still leave a job running. Never retry the submission.
+          let text = jobUrl
+            ? await fetchTextWithTransientRetry(jobUrl, authHeaderValue, controller.signal, statusPrefix)
+            : await fetchText(requestUrl, authHeaderValue, controller.signal);
+          while (true) {
+            throwIfAborted(controller.signal);
+            // EAS can return the data directly at submission or during polling.
+            if (!/^\s*[\[{]/.test(text)) {
+              return validateEasResult(text);
             }
 
-            console.error("EAS async job reported ERROR status", {
-              attempts,
-              jobUrl,
-              pollPayload,
-              pollTextSnippet: String(pollText || "").slice(0, 800),
-            });
-            throw new Error(`Server reported ERROR status for the async job at ${jobUrl}. ${asyncErrorDetail}`);
+            const payload = parseResponsePayload(text);
+            const status = String(payload?.status || "").trim().toUpperCase();
+            const elapsed = Math.round((Date.now() - startedAt) / 1000);
+            if (status === "FINISHED") {
+              if (!payload.url) {
+                throw new Error(`${statusPrefix}: EAS returned no result URL.`);
+              }
+              updateStatus(`${statusPrefix}: retrieving results after ${elapsed}s…`);
+              job.resultUrl = normalizeEasTargetUrl(payload.url, jobUrl || requestUrl);
+              return await readResult();
+            }
+            if (status === "ERROR") {
+              const detail = describeAsyncJobError(payload, text);
+              if (!jobUrl || !/No such job_id/i.test(detail) || missingJobRetries >= 3) {
+                throw new EasJobError(`${statusPrefix}: ${detail}`);
+              }
+              missingJobRetries += 1;
+            } else {
+              if (!["RUNNING", "PENDING", "QUEUED", "SUBMITTED"].includes(status)) {
+                throw new Error(`${statusPrefix}: unexpected EAS status ${status || "(missing)"}. Polling stopped.`);
+              }
+              missingJobRetries = 0;
+              if (payload.url) {
+                jobUrl = normalizeEasTargetUrl(payload.url, jobUrl || requestUrl);
+                job.pollUrl = jobUrl;
+              }
+            }
+            if (!jobUrl) {
+              throw new Error(`${statusPrefix}: EAS returned no polling URL.`);
+            }
+
+            const phase = missingJobRetries ? "waiting for job registration" : status;
+            const next = Math.ceil(pollIntervalMs / 1000);
+            updateStatus(`${statusPrefix}: ${phase} · ${elapsed}s elapsed · ${attempts} polls · next check in ${next}s`);
+            await delay(pollIntervalMs, controller.signal);
+            pollIntervalMs = Math.min(pollIntervalMs * 1.5, MAX_POLL_INTERVAL_MS);
+            attempts += 1;
+            updateStatus(`${statusPrefix}: checking poll ${attempts} · ${Math.round((Date.now() - startedAt) / 1000)}s elapsed`);
+            text = await fetchTextWithTransientRetry(
+              jobUrl, authHeaderValue, controller.signal, `${statusPrefix}: poll ${attempts}`
+            );
           }
-
-          if (missingJobIdRetries > 0) {
-            missingJobIdRetries = 0;
+        } catch (error) {
+          job.canResume = Boolean(jobUrl || job.resultUrl) && (controller.signal.aborted || isTransientReadError(error));
+          if (controller.signal.aborted && !signal?.aborted) {
+            throw new Error(
+              `${statusPrefix}: stopped waiting after ${JOB_TIMEOUT_MS / 60000} minutes. EAS may still be processing the query.`
+            );
           }
+          throw error;
+        } finally {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", stop);
         }
-
-        if (!finished) {
-          throw new Error(
-            `EAS job still running after ${Math.round(JOB_TIMEOUT_MS / 60000)} minutes. Narrow the query, or use the generated script, which can wait longer.`
-          );
-        }
-
-        return finalUrl;
       }
 
       function downloadBlob(blob, filename) {
@@ -2434,13 +2553,14 @@
 
         try {
           const zip = createZipBuilder();
+          const auth = encodeAuth(usernameInput.value.trim(), passwordInput.value);
           const usedNames = new Set();
           let downloadedCount = 0;
 
           for (const file of selectedFiles) {
             downloadedCount += 1;
             updateStatus(`Downloading file ${downloadedCount}/${selectedFiles.length}...`);
-            const fileBlob = await fetchBlob(file.url, querySession.auth);
+            const fileBlob = await fetchBlob(file.url, auth);
             await zip.addBlob(makeUniqueZipEntryName(file.fileName, downloadedCount - 1, usedNames), fileBlob);
           }
 
@@ -2496,14 +2616,12 @@
 
         try {
           updateStatus("Requesting matching XML from EAS (one REST job)...");
-          const xmlResultUrl = await runAsyncEasRequest(
+          const xmlText = await runAsyncEasRequest(
             buildMetadataRequestUrl(querySession.dataProduct, querySession.query, querySession.project),
-            querySession.auth,
+            encodeAuth(usernameInput.value.trim(), passwordInput.value),
             "XML job"
           );
-          const products = parseProductDocuments(
-            await fetchTextWithTransientRetry(xmlResultUrl, querySession.auth, undefined, "XML result")
-          );
+          const products = parseProductDocuments(xmlText);
           querySession.jobCount += 1;
           queryJobCount.textContent = String(querySession.jobCount);
           const zip = createZipBuilder();
@@ -2555,44 +2673,38 @@
         return fieldCatalogueIndexPromise;
       }
 
-      async function loadFieldCatalogue(dataProduct) {
-        if (fieldCache.has(dataProduct)) {
-          return fieldCache.get(dataProduct);
+      async function readFieldCatalogue(name) {
+        // Share the in-flight request too, including across products using the same Header fields.
+        if (!fieldCache.has(name)) {
+          const url = `${FIELD_CATALOGUE_URL}${encodeURIComponent(name)}.json`;
+          const pending = fetch(url)
+            .then((response) => response.ok ? response.json() : null)
+            .then((payload) => payload && { fields: payload.fields || [], headerOnly: name === "header" })
+            .catch(() => null);
+          fieldCache.set(name, pending);
         }
+        const catalogue = await fieldCache.get(name);
+        if (!catalogue) {
+          fieldCache.delete(name);
+        }
+        return catalogue;
+      }
 
+      async function loadFieldCatalogue(dataProduct) {
         const availableProducts = await loadFieldCatalogueIndex();
         if (availableProducts.has(dataProduct)) {
-          try {
-            const response = await fetch(`${FIELD_CATALOGUE_URL}${encodeURIComponent(dataProduct)}.json`);
-            if (response.ok) {
-              const payload = await response.json();
-              const catalogue = { fields: payload.fields || [], headerOnly: false };
-              fieldCache.set(dataProduct, catalogue);
-              return catalogue;
-            }
-          } catch (_networkError) {
-            // Fall through to common Header fields.
-          }
-        }
-
-        try {
-          const response = await fetch(`${FIELD_CATALOGUE_URL}header.json`);
-          if (response.ok) {
-            const payload = await response.json();
-            const catalogue = { fields: payload.fields || [], headerOnly: true };
-            fieldCache.set(dataProduct, catalogue);
+          const catalogue = await readFieldCatalogue(dataProduct);
+          if (catalogue) {
             return catalogue;
           }
-        } catch (_networkError) {
-          // The query builder stays empty if neither local catalogue is available.
         }
-        return null;
+        return readFieldCatalogue("header");
       }
 
       function updateBuilderSelection() {
         const entry = builderFields.find(([path]) => path === builderFieldSelect.value);
         builderFieldDoc.textContent = entry ? entry[2] || `Type: ${entry[1] || "unknown"}` : "";
-        builderAddBtn.disabled = !entry;
+        builderAddBtn.disabled = !entry || queryInput.disabled;
       }
 
       function renderBuilderFields() {
@@ -2834,6 +2946,9 @@
 
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
+        if (queryInProgress || downloadInProgress) {
+          return;
+        }
         updateError("");
 
         const username = usernameInput.value.trim();
@@ -2850,72 +2965,23 @@
 
         const queryAbortController = new AbortController();
         activeQueryAbortController = queryAbortController;
+        const progress = (event.submitter === resumeQueryBtn && interruptedQuery) || { jobCount: 0 };
         try {
           const maximumFiles = parseMaximumFiles(maximumFilesInput.value);
           clearQueryResults();
 
+          queryInProgress = true;
           setQueryInputsDisabled(true);
           submitBtn.disabled = true;
           stopQueryBtn.disabled = false;
 
           const auth = encodeAuth(username, password);
           const queryStartedAt = Date.now();
-          let jobCount = 0;
-          let files;
-
-          updateStatus("Submitting one EAS REST job for the matching file names...");
-          try {
-            const listingResultUrl = await runAsyncEasRequest(
-              buildDownloadableFileLookupUrl(dataProduct, query, project),
-              auth,
-              "File listing job",
-              queryAbortController.signal
-            );
-            jobCount += 1;
-            const listingText = await fetchTextWithTransientRetry(
-              listingResultUrl,
-              auth,
-              queryAbortController.signal,
-              "File listing result"
-            );
-            if (/^\s*[<{]/.test(listingText)) {
-              throw new Error("EAS returned XML or job status instead of a file listing.");
-            }
-            files = extractDownloadableFiles(listingText);
-          } catch (listingError) {
-            if (
-              isAbortError(listingError) ||
-              listingError.status === 401 ||
-              listingError.status === 403 ||
-              isTransientReadError(listingError)
-            ) {
-              throw listingError;
-            }
-            console.warn("File listing job failed; retrying with full product metadata", listingError);
-            updateStatus("File listing failed; retrying with full product metadata (one REST job)...");
-            const metadataResultUrl = await runAsyncEasRequest(
-              buildMetadataRequestUrl(dataProduct, query, project),
-              auth,
-              "Metadata job",
-              queryAbortController.signal
-            );
-            jobCount += 1;
-            const metadataText = await fetchTextWithTransientRetry(
-              metadataResultUrl,
-              auth,
-              queryAbortController.signal,
-              "Metadata result"
-            );
-            files = filesFromProducts(parseProductDocuments(metadataText));
-          }
-
-          const productCount = countDistinctProducts(files);
-          const capped = maximumFiles > 0 && files.length > maximumFiles;
-          if (capped) {
-            files = files.slice(0, maximumFiles);
-          }
+          const { files, productCount, jobCount, capped } = await queryFiles(
+            dataProduct, query, project, maximumFiles, auth, queryAbortController.signal, progress
+          );
+          throwIfAborted(queryAbortController.signal);
           querySession = {
-            auth,
             project,
             dataProduct,
             query,
@@ -2932,12 +2998,21 @@
           const elapsedSeconds = Math.max(1, Math.round((Date.now() - queryStartedAt) / 1000));
           updateStatus(
             `Query complete in ${elapsedSeconds}s using ${jobCount} EAS job${jobCount === 1 ? "" : "s"}. ` +
-              `Found ${files.length} DSS file${files.length === 1 ? "" : "s"} from ${productCount} product${productCount === 1 ? "" : "s"}.`
+              `${productCount} matching product${productCount === 1 ? "" : "s"}. Showing ${files.length} DSS file${files.length === 1 ? "" : "s"}.`
           );
         } catch (error) {
+          // Keep only job URLs and the bounded ID selection in this tab, never credentials.
+          if (progress.job?.canResume) {
+            interruptedQuery = progress;
+            resumeQueryBtn.hidden = false;
+            submitBtn.textContent = "Start New Query";
+            updateError(isAbortError(error) ? "" : error.message);
+            updateStatus("Stopped polling. EAS may still be processing the job. Resume Query checks the existing job.");
+            return;
+          }
           if (isAbortError(error)) {
             updateError("");
-            updateStatus("Query stopped.");
+            updateStatus("Stopped polling. EAS may still be processing the job.");
             return;
           }
           console.error("EAS query request failed", {

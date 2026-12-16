@@ -11,16 +11,27 @@ of that type. Query expressions use `field operator value`, joined with `&`, for
 Header.DataSetRelease=DR1_R1
 ```
 
-Supported operators: `=`, `!=`, `>`, `>=`, `<`, `<=`, and `like`. The query builder lists fields from the local
-`fields/` catalogue. It falls back to common Header fields for products without a schema in Data Model 10.0.2. EAS can
-filter only on fields it indexes.
+The collapsible query builder supports `=`, `!=`, `>`, `>=`, `<`, `<=`, and `like`. It lists fields from the local
+`fields/` catalogue and falls back to common Header fields for products without a schema in Data Model 10.0.2. EAS can
+filter only on fields it indexes. Products without a DR1 documentation card link to the DR1 documentation index.
 
-Run Query submits an asynchronous EAS REST job. It first requests product IDs and data file names in CSV. If that listing
-is unsupported or returns an unusable format, the page retries with one full metadata XML job. Transient HTTP/network
-failures retry the same safe poll/result request and do not start a duplicate query. REST
-queries have no DbView 10,000-row limit. **Maximum Number of Files** optionally trims results in the browser after EAS
-returns them; blank means no limit. Large matches can take longer while EAS prepares the complete result; add an indexed
-condition to narrow the query. Results show 500 files at a time, with a button to reveal more.
+**Maximum Number of Files** controls how the page and the data CLI look up files.
+
+- **1–25** requests only `Header.ProductId.LimitedString` for matching products. A second REST job fetches XML for the
+  first N distinct IDs using equality or `includes(...)`. Like Harvester, the downloader reads filenames locally
+  from XML. This skips the slow nested `FileName` field query. For VIS frames it uses `Data.DataStorage.DataContainer.FileName`
+  so PSF, background and other auxiliary references do not fill the preview. An empty ID result skips the XML job.
+  The ID search still covers the full query, so broad filters can take time. Products with missing or shared files
+  can yield fewer than N unique links.
+- **Blank or larger than 25** uses a single bulk file listing. A larger maximum trims the returned list locally. This
+  avoids splitting thousands of IDs across many URLs. Blank returns all files without the DbView 10,000-row cap.
+
+The page shows 500 files at a time. While EAS works, the status identifies the current step and elapsed time for that job.
+**Stop Query** stops browser polling. EAS may continue processing a submitted job. A temporary network or HTTP error
+retries the same poll or result URL with backoff. After a stop, timeout or repeated 520 errors, use **Resume Query**
+in the same tab to check the existing job. This option is available only if EAS returned a job or result URL.
+Refreshing the page or changing the inputs clears it. A failed submission is never replayed automatically.
+If EAS explicitly rejects the bulk listing fields, the XML fallback uses the same product filter.
 
 The page displays direct DSS links. Browser ZIP downloads support up to 25 selected data files or 2,000 matching XML
 products because ZIP creation uses browser memory. For larger downloads, use the generated Python script. XML requests
@@ -29,28 +40,27 @@ use one REST job for all matching products.
 ## Generated download commands
 
 The **Selected-file download script** panel can generate Python or shell commands for Data, XML, or Both. Data files
-remain selected by default. When all data files are selected, the Python script embeds the query and optional file limit;
-the script repeats the query when run. When only some files are selected, it embeds their DSS URLs explicitly. XML
-downloads always cover all matching products.
+start selected. For a 1–25 file preview or a manual subset, the Python script embeds the selected DSS URLs and any
+available MD5 checksums so a data download needs no further EAS query. For other full selections it embeds the
+query and optional file limit. XML
+downloads always cover all matching products, including when you choose **Both**.
 
 The Python script is based on [`download_eas_script.py`](download_eas_script.py). It uses Basic authentication, verifies
 TLS by default, resumes partial `.part` files, checks available MD5 checksums, skips existing files, and reuses one
-connection per host while downloading a list. It uses one asynchronous REST job for a data-file listing or XML metadata.
-If EAS rejects the listing format, it falls back to full product metadata. Transient failures retry safe poll/result reads and
-stop without submitting a duplicate metadata job.
+connection per host while downloading a list. XML and Both use one metadata job for all matching products.
 
 Set `EAS_USERNAME` in your environment or provide `--username`. The Python script reads `EAS_PASSWORD` if set and
 otherwise prompts securely. Generated shell commands use curl's interactive password prompt. The CLI has no password
 argument or password-file option, so passwords stay out of shell history and process listings. The page never embeds
-credentials in generated commands.
+credentials in generated commands or saves them to browser storage.
 
 Examples:
 
 ```bash
-# Print matching data URLs without downloading files; prompts for password if EAS_PASSWORD is unset.
+# Preview up to ten data URLs without downloading files.
 python3 download_eas_script.py --username USER \
     --data_product DpdVisCalibratedQuadFrame \
-    --query "Header.DataSetRelease=DR1_R1" --download data --list_only
+    --query "Header.DataSetRelease=DR1_R1" --download data --max_files 10 --list_only
 
 # Download at most two data files.
 python3 download_eas_script.py --username USER \
@@ -68,7 +78,7 @@ CLI options:
 - `--download`: `xml`, `data`, or `both`; default `xml`.
 - `--xml_output_dir`, `--data_output_dir`: output directories; defaults `eas-xml` and `eas-data`.
 - `--max_files`: maximum number of data files; default no limit.
-- `--list_only`: run query and print URLs without downloading data files.
+- `--list_only`: print only data URLs to standard output, with progress on standard error. No XML or data files are saved.
 - `--poll_interval`: initial asynchronous job poll interval in seconds; default `2`.
 - `--job_timeout`: job timeout in seconds; default `3600`.
 - `--insecure`: disable TLS verification for EAS and DSS connections.
@@ -111,13 +121,21 @@ For local use, serve this directory over HTTP; do not open `index.html` as a `fi
 python3 -m http.server 8000
 ```
 
-Then open [localhost:8000](http://localhost:8000). The field catalogue and Python script are loaded as local files by
-the page.
+Then open [localhost:8000](http://localhost:8000). In a remote VS Code workspace, use the **Ports** panel to forward
+port 8000 and open its local address. The page loads the field catalogue and Python script from the same server.
 
 ## Checks
 
 ```bash
 python3 -m unittest discover -s tests
+```
+
+The optional Chromium tests use Node.js and Playwright. All EAS and DSS responses in these tests are simulated.
+
+```bash
+npm install --no-save --no-package-lock playwright-core
+npx playwright-core install chromium --only-shell
+node --test tests/browser_query.test.cjs
 ```
 
 Extract the inline page script and check syntax with the VS Code bundled Node executable if `node` is not on `PATH`:

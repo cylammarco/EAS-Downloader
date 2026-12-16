@@ -1,0 +1,408 @@
+// Offline checks for the real page. All proxy traffic is intercepted before leaving Chromium.
+const { test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
+const path = require("node:path");
+const { chromium } = require("playwright-core");
+
+const root = path.resolve(__dirname, "..");
+const idField = "Header.ProductId.LimitedString";
+const fileField = "Data.DataStorage.DataContainer.FileName";
+const ids = Array.from({ length: 12057 }, (_, index) => "prod-" + index);
+const idList = [idField, ...ids].map(id => '"' + id + '"').join("\r\n");
+const listing = products => [idField + "," + fileField, ...products.map(id => id + "," + id + ".fits")].join("\n");
+const metadata = products => '<?xml version="1.0"?>' + products.map(id =>
+  `<vis:Frame xmlns:vis="urn:vis"><Header><ProductId>${id}</ProductId></Header><Data>
+    <PsfModelStorage><DataContainer><FileName>psf.fits</FileName></DataContainer></PsfModelStorage>
+    <DataStorage><DataContainer checksumMethod="MD5" checksumValue="0123456789abcdef0123456789abcdef">
+      <FileName>${id}.fits</FileName></DataContainer></DataStorage>
+  </Data></vis:Frame>`
+).join("");
+let browser;
+
+before(async () => { browser = await chromium.launch(); });
+after(async () => { await browser?.close(); });
+
+async function openPage(t, reply, maximum = "10") {
+  const page = await browser.newPage({ viewport: { width: 1600, height: 1100 }, reducedMotion: "reduce" });
+  const errors = [];
+  t.after(async () => {
+    await page.close();
+    assert.deepEqual(errors, []);
+  });
+  page.setDefaultTimeout(5000);
+  page.on("pageerror", e => errors.push(e.message));
+  const requests = [];
+  const assets = [];
+  await page.route("**/*", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.host === "localhost") {
+      const file = decodeURIComponent(url.pathname.slice(1)) || "index.html";
+      assets.push(file);
+      return route.fulfill({ path: path.join(root, file) });
+    }
+    if (url.host !== "eas-downloader-proxy.cylammarco.workers.dev") {
+      // No third-party scripts are needed for query or script generation.
+      return route.fulfill({ body: "", contentType: "application/javascript" });
+    }
+    const headers = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type" };
+    if (request.method() === "OPTIONS") return route.fulfill({ headers, status: 204 });
+    const target = new URL(request.postDataJSON().url);
+    requests.push(target);
+    const response = await reply(target, requests.length);
+    return route.fulfill({ headers, ...response });
+  });
+  await page.goto("http://localhost/");
+  await page.fill("#username", "fixture");
+  await page.fill("#password", "dummy-browser-password");
+  await page.selectOption("#dataProductType", "VIS");
+  await page.selectOption("#dataProduct", "DpdVisCalibratedQuadFrame");
+  await page.fill("#query", "Header.DataSetRelease = DR1_R1");
+  await page.fill("#maximumFiles", maximum);
+  // Speed up poll and retry delays while preserving the independent job deadline.
+  await page.evaluate(() => {
+    const timer = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) => timer(fn, ms <= 15000 ? 2 : ms, ...args);
+  });
+  return { page, requests, assets };
+}
+
+async function submit(page) {
+  await page.click("#submitBtn");
+  await page.waitForFunction(() => !document.querySelector("#submitBtn").disabled);
+}
+
+test("ten-file preview uses two sequential REST jobs and pins the returned files", async t => {
+  const replies = [
+    { json: { status: "RUNNING", url: "/REST?job_id=1" } },
+    { status: 520, body: "error code: 520" },
+    { json: { status: "FINISHED", url: "/REST?result=1" } },
+    { body: idList },
+    { json: { status: "FINISHED", url: "/REST?result=2" } },
+    { body: metadata(ids.slice(0, 10)) },
+  ];
+  const { page, requests } = await openPage(t, () => replies.shift() || { status: 400 });
+  await submit(page);
+  assert.equal(await page.innerText("#errorText"), "");
+  assert.equal(requests.length, 6);
+  assert.equal(requests[0].searchParams.get("fields"), idField);
+  assert.equal(requests[0].searchParams.get("Header.DataSetRelease"), "DR1_R1");
+  assert.equal(requests[1].href, requests[2].href);
+  const lookup = requests[4].searchParams;
+  assert.equal(lookup.get("PROJECT"), "EUCLID");
+  assert.equal(lookup.get("class_name"), "DpdVisCalibratedQuadFrame");
+  assert.equal(lookup.get(idField), "includes(" + ids.slice(0, 10).join(",") + ")");
+  assert.equal(lookup.has("fields"), false);
+  assert.equal(lookup.get("make_asy"), "True");
+  assert.ok(requests[4].href.includes("=includes("));
+  assert.equal(await page.innerText("#queryReturnedRows"), String(ids.length));
+  assert.equal(await page.innerText("#queryJobCount"), "2");
+  assert.equal(await page.locator(".download-item").count(), 10);
+  const script = await page.evaluate(() => copyableScript);
+  assert.ok(script.includes('"files": ['));
+  assert.ok(script.includes("/prod-9.fits"));
+  assert.ok(script.includes('"checksums": {'));
+  assert.ok(script.includes("0123456789abcdef0123456789abcdef"));
+  assert.ok(!script.includes("psf.fits"));
+  assert.ok(!script.includes("dummy-browser-password"));
+  assert.ok(!script.includes('"fixture"'));
+  // Execute the generated standalone script offline. A pinned preview must not contact EAS again.
+  const check = spawnSync("python3", ["-c", [
+    "import sys",
+    "def offline(event, args):",
+    "    if event.startswith('socket.'): raise RuntimeError('unexpected network access')",
+    "sys.addaudithook(offline)",
+    "exec(compile(sys.stdin.read(), 'preview.py', 'exec'))",
+  ].join("\n"), "--list_only"], {
+    input: script, encoding: "utf8", timeout: 5000,
+    env: { PATH: process.env.PATH, EAS_USERNAME: "test", EAS_PASSWORD: "dummy" }
+  });
+  assert.equal(check.status, 0, check.stderr);
+  assert.deepEqual(check.stdout.trim().split("\n"), ids.slice(0, 10).map(id => `https://euclidsoc.esac.esa.int/${id}.fits`));
+  assert.equal(await page.evaluate(() => "auth" in querySession), false);
+});
+
+test("unlimited query accepts CSV directly from a poll, with no row cap", async t => {
+  const { page, requests } = await openPage(t, (_, n) => n === 1
+    ? { json: { status: "RUNNING", url: "/REST?job_id=1" } }
+    : { body: listing(ids) }, "");
+  await submit(page);
+  assert.equal(requests.length, 2);
+  assert.equal(await page.innerText("#queryDownloadableFiles"), String(ids.length));
+  assert.equal(await page.locator(".download-item").count(), 500);
+  await page.click("#showMoreBtn");
+  assert.equal(await page.locator(".download-item").count(), 1000);
+  assert.equal(requests.length, 2);
+});
+
+test("the largest preview fits one metadata request, larger limits keep one bulk request", async t => {
+  const longIds = Array.from({ length: 25 }, (_, n) => String(n).padStart(296, "x"));
+  const replies = [
+    { body: [idField, ...longIds].join("\n") },
+    { body: metadata(longIds) },
+    { body: listing(ids) },
+  ];
+  const { page, requests } = await openPage(t, () => replies.shift() || { status: 400 }, "25");
+  await submit(page);
+  assert.equal(await page.innerText("#errorText"), "");
+  assert.equal(requests.length, 2);
+  assert.ok(requests[1].href.length < 8000);
+  assert.equal(await page.locator(".download-item").count(), 25);
+  await page.fill("#maximumFiles", "26");
+  await submit(page);
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].searchParams.get("fields"), idField + ":" + fileField);
+  assert.equal(await page.innerText("#queryJobCount"), "1");
+  assert.equal(await page.innerText("#queryReturnedRows"), String(ids.length));
+  assert.equal(await page.locator(".download-item").count(), 26);
+});
+
+test("an empty ID result or duplicate IDs never cause a full-release file request", async t => {
+  const replies = [
+    { body: idField + "\n" },
+    { body: idField + '\r\n"p1"\r\n"p1"\r\n' },
+    { body: metadata(["p1"]) },
+  ];
+  const { page, requests } = await openPage(t, () => replies.shift() || { status: 400 });
+  await submit(page);
+  assert.equal(requests.length, 1);
+  assert.equal(await page.innerText("#queryReturnedRows"), "0");
+  await submit(page);
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].searchParams.get(idField), "p1");
+  assert.equal(await page.innerText("#queryDownloadableFiles"), "1");
+});
+
+test("unsupported bulk file field falls back to XML with the same release filter", async t => {
+  const replies = [
+    { status: 400, body: "Unsupported field " + fileField },
+    { body: ["p1", "p2"].map(id =>
+      `<?xml version="1.0"?><Product><ProductId>${id}</ProductId><FileName>${id}.fits</FileName></Product>`
+    ).join("") },
+  ];
+  const { page, requests } = await openPage(t, () => replies.shift() || { status: 400 }, "");
+  await submit(page);
+  assert.equal(await page.innerText("#errorText"), "");
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].searchParams.get("Header.DataSetRelease"), "DR1_R1");
+  assert.equal(requests[1].searchParams.has("fields"), false);
+  assert.equal(await page.innerText("#queryDownloadableFiles"), "2");
+  assert.equal(await page.innerText("#queryReturnedRows"), "2");
+});
+
+test("unrelated XML cannot turn an ID preview into downloads from another product", async t => {
+  const { page, requests } = await openPage(t, (_, n) => n === 1
+    ? { body: idField + "\np1\np2" } : { body: metadata(["p3"]) });
+  await submit(page);
+  assert.equal(requests.length, 2);
+  assert.match(await page.innerText("#errorText"), /did not match/);
+  assert.equal(await page.locator(".download-item").count(), 0);
+});
+
+test("builder uses available product fields, common header fallback, and DR1 card links", async t => {
+  const { page, assets, requests } = await openPage(t, () => ({ status: 500 }));
+  await page.click("#queryBuilder summary");
+  await page.waitForFunction(() => /fields for DpdVisCalibratedQuadFrame/.test(document.querySelector("#builderStatus").innerText));
+  await page.fill("#query", "");
+  await page.fill("#builderFilter", "DataSetRelease");
+  await page.selectOption("#builderField", "Header.DataSetRelease");
+  await page.fill("#builderValue", "DR1_R1");
+  await page.click("#builderAddBtn");
+  assert.equal(await page.inputValue("#query"), "Header.DataSetRelease=DR1_R1");
+  await page.selectOption("#dataProduct", "DpdCTICalibrationResults");
+  await page.waitForFunction(() => /common Header fields/.test(document.querySelector("#builderStatus").innerText));
+  assert.equal(assets.filter(file => file === "fields/header.json").length, 1);
+  assert.ok(!assets.includes("fields/_header.json"));
+  assert.ok(!assets.includes("fields/DpdCTICalibrationResults.json"));
+  assert.equal(await page.getAttribute("#dataProductDocLink", "href"),
+    "http://st-dm.pages.euclid-sgs.uk/data-product-doc/dmdr1/");
+  await page.selectOption("#dataProductType", "SHE");
+  await page.selectOption("#dataProduct", "DpdSheMetaCalFinalCatalog");
+  assert.equal(await page.getAttribute("#dataProductDocLink", "href"),
+    "http://st-dm.pages.euclid-sgs.uk/data-product-doc/dmdr1/shedpd/dpcards/she_metacalfinalcatalog.html");
+  assert.equal(requests.length, 0);
+});
+
+test("aborted, unknown and malformed job statuses stop without starting another query", async t => {
+  const { page, requests } = await openPage(t, (_, n) => ({
+    json: { status: ["ABORTED", "UNKNOWN", undefined][n - 1], url: "/REST?job_id=2" }
+  }));
+  for (const [index, expected] of ["ABORTED", "UNKNOWN", "(missing)"].entries()) {
+    await submit(page);
+    assert.equal(requests.length, index + 1);
+    assert.ok((await page.innerText("#errorText")).includes(expected));
+  }
+});
+
+test("relative job results stay on the EAS node that processed the query", async t => {
+  const node = "eas-dps-rest-ops-node02.esac.esa.int";
+  const replies = [
+    { json: { status: "RUNNING", url: `https://${node}/REST?job_id=1` } },
+    { json: { status: "RUNNING", url: "?job_id=2" } },
+    { json: { status: "FINISHED", url: "/REST?result=2" } },
+    { body: listing(["p1"]) },
+  ];
+  const { page, requests } = await openPage(t, () => replies.shift() || { status: 400 }, "");
+  await submit(page);
+  assert.equal(await page.innerText("#errorText"), "");
+  assert.equal(requests.length, 4);
+  assert.ok(requests.slice(1).every(url => url.host === node && url.pathname === "/REST"));
+  assert.equal(requests[2].search, "?job_id=2");
+});
+
+test("a missing job during registration uses the same poll URL, even if no new URL is sent", async t => {
+  const replies = [
+    { json: { status: "RUNNING", url: "/REST?job_id=1" } },
+    { json: { status: "ERROR", message: "No such job_id" } },
+    { json: { status: "RUNNING" } },
+    { body: listing(["p1"]) },
+  ];
+  const { page, requests } = await openPage(t, () => replies.shift() || { status: 400 }, "");
+  await submit(page);
+  assert.equal(await page.innerText("#errorText"), "");
+  assert.equal(requests.length, 4);
+  assert.ok(requests.slice(1).every(url => url.search === "?job_id=1"));
+});
+
+test("a lost submission, login failure or unexpected login page cannot generate another job", async t => {
+  const replies = [
+    { status: 520, body: "error code: 520" },
+    { status: 403, body: "Secure server - provide authorization" },
+    { body: "<!DOCTYPE html><html><body>Login</body></html>" },
+  ];
+  const { page, requests } = await openPage(t, () => replies.shift() || { status: 400 }, "");
+  for (const [index, expected] of [/520/, /403/, /login/].entries()) {
+    await submit(page);
+    assert.equal(requests.length, index + 1);
+    assert.match(await page.innerText("#errorText"), expected);
+    assert.ok(await page.isHidden("#resumeQueryBtn"));
+  }
+});
+
+test("stop cancels pending work without starting a second job", async t => {
+  const { page, requests } = await openPage(t, () => ({ json: { status: "RUNNING", url: "/REST?job_id=1" } }));
+  await page.evaluate(() => {
+    const timer = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) => timer(fn, ms === 2000 ? 60000 : ms, ...args);
+  });
+  await page.click("#submitBtn");
+  await page.waitForFunction(() => document.querySelector("#statusText").textContent.includes("RUNNING"));
+  assert.ok(await page.isDisabled("#builderAddBtn"));
+  assert.ok(await page.isDisabled("#builderField"));
+  await page.click("#stopQueryBtn");
+  await page.waitForFunction(() => !document.querySelector("#submitBtn").disabled);
+  assert.match(await page.innerText("#statusText"), /Stopped polling/);
+  assert.ok(await page.isEnabled("#builderField"));
+  assert.equal(requests.length, 1);
+  assert.ok(await page.isVisible("#resumeQueryBtn"));
+  await page.fill("#maximumFiles", "5");
+  assert.ok(await page.isHidden("#resumeQueryBtn"));
+  assert.equal(await page.evaluate(() => interruptedQuery), null);
+});
+
+test("the deadline aborts an in-flight poll and re-enables the form", async t => {
+  const { page, requests } = await openPage(t, (_, n) => n === 1
+    ? { json: { status: "RUNNING", url: "/REST?job_id=1" } }
+    : { body: listing(["p1"]) });
+  await page.evaluate(() => {
+    // Hold the poll open independently of the app's timers and let the deadline abort it.
+    const original = window.fetch;
+    const timer = window.setTimeout;
+    let expire;
+    window.setTimeout = (fn, ms, ...args) => {
+      if (ms === 30 * 60 * 1000) expire = fn;
+      return timer(fn, ms, ...args);
+    };
+    window.fetch = (url, opts) => {
+      if (!opts?.body || !JSON.parse(opts.body).url.includes("job_id=")) return original(url, opts);
+      return new Promise((_, reject) => {
+        opts.signal.addEventListener("abort", () => reject(opts.signal.reason));
+        queueMicrotask(expire);
+      });
+    };
+  });
+  await submit(page);
+  assert.equal(requests.length, 1);
+  assert.match(await page.innerText("#errorText"), /stopped waiting after 30 minutes/);
+  assert.ok(await page.isEnabled("#submitBtn"));
+  assert.ok(await page.isVisible("#resumeQueryBtn"));
+});
+
+test("repeated 520s retry the active job a bounded number of times", async t => {
+  const { page, requests } = await openPage(t, (_, n) => n === 1
+    ? { json: { status: "RUNNING", url: "/REST?job_id=1" } }
+    : { status: 520, body: "error code: 520" });
+  await submit(page);
+  assert.equal(requests.length, 5);
+  assert.ok(requests.slice(1).every(url => url.search === "?job_id=1"));
+  assert.match(await page.innerText("#errorText"), /520/);
+  assert.ok(await page.isVisible("#resumeQueryBtn"));
+});
+
+for (const step of ["poll", "result"]) {
+  test(`resume after a 520 at the XML ${step} skips both submissions and the ID lookup`, async t => {
+    const state = step === "poll" ? "RUNNING" : "FINISHED";
+    const { page, requests } = await openPage(t, (_, n) => {
+      if (n === 1) return { body: idList };
+      if (n === 2) return { json: { status: state, url: `/REST?${step}=2` } };
+      if (n <= 6) return { status: 520, body: "error code: 520" };
+      return { body: metadata(ids.slice(0, 10)) };
+    });
+    await submit(page);
+    assert.equal(requests.length, 6);
+    assert.match(await page.innerText("#errorText"), /520/);
+    const progress = await page.evaluate(() => JSON.stringify(interruptedQuery));
+    assert.ok(!progress.includes("dummy-browser-password"));
+    assert.ok(!progress.includes("Basic "));
+    await page.click("#resumeQueryBtn");
+    await page.waitForFunction(() => !document.querySelector("#submitBtn").disabled);
+    assert.equal(await page.innerText("#errorText"), "");
+    assert.equal(requests.length, 7);
+    assert.ok(requests.slice(2).every(url => url.search === `?${step}=2`));
+    assert.equal(await page.innerText("#queryJobCount"), "2");
+    assert.equal(await page.innerText("#queryReturnedRows"), String(ids.length));
+    assert.equal(await page.locator(".download-item").count(), 10);
+    assert.equal(await page.evaluate(() => interruptedQuery), null);
+    assert.ok(await page.isHidden("#resumeQueryBtn"));
+  });
+}
+
+test("resuming a paused ID search submits only the bounded XML request", async t => {
+  const replies = [
+    { json: { status: "PENDING", url: "/REST?job_id=1" } },
+    ...Array.from({ length: 4 }, () => ({ status: 520, body: "busy" })),
+    { body: idList },
+    { body: metadata(ids.slice(0, 10)) },
+  ];
+  const { page, requests } = await openPage(t, () => replies.shift() || { status: 400 });
+  await submit(page);
+  await page.click("#resumeQueryBtn");
+  await page.waitForFunction(() => !document.querySelector("#submitBtn").disabled);
+  assert.equal(await page.innerText("#errorText"), "");
+  assert.equal(requests.length, 7);
+  assert.ok(requests.slice(1, 6).every(url => url.search === "?job_id=1"));
+  assert.equal(requests[6].searchParams.get(idField), "includes(" + ids.slice(0, 10).join(",") + ")");
+  assert.equal(await page.innerText("#queryJobCount"), "2");
+});
+
+test("drag, reset and keyboard resizing change actual content width and mobile view fits", async t => {
+  const { page } = await openPage(t, () => ({ status: 500 }));
+  const handle = page.locator("#widthHandle");
+  await handle.scrollIntoViewIfNeeded();
+  const box = await handle.boundingBox();
+  const width = () => page.locator("main").evaluate(main => main.offsetWidth);
+  assert.equal(await width(), 1176);
+  await page.mouse.move(box.x + 8, box.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 68, box.y + 8, { steps: 4 });
+  await page.mouse.up();
+  assert.equal(await width(), 1296);
+  await handle.dblclick();
+  assert.equal(await width(), 1176);
+  await page.locator("#widthHandle").press("ArrowRight");
+  await page.waitForFunction(() => document.querySelector("main").offsetWidth > 1176);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.click("#queryBuilder summary");
+  await page.waitForFunction(() => document.documentElement.scrollWidth === 390);
+});

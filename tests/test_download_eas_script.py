@@ -1,12 +1,14 @@
 import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import socketserver
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -66,26 +68,50 @@ class FakeEas(http.server.BaseHTTPRequestHandler):
     def handle_rest(self, parts, state):
         params = parse_qsl(parts.query, keep_blank_values=True)
         job_id = dict(params).get("job_id")
+        step = "submit" if job_id is None else "result" if "result" in dict(params) else "poll"
+        if state.get("truncate_once") == step:
+            state["truncate_once"] = None
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b'{"status":')
+            self.close_connection = True
+            return
         if job_id is None:
             if state["submission_failures"]:
                 status = state["submission_failures"].pop(0)
                 self.reply(status, ("error code: %d" % status).encode())
                 return
             state["submitted"].append(params)
+            if state.get("rejected_field") and state["rejected_field"] in dict(params).get("fields", ""):
+                self.reply(400, b"Unsupported field Data.DataStorage.DataContainer.FileName")
+                return
             body = json.dumps({"status": "RUNNING", "url": "http://%s/REST?job_id=1" % self.headers["Host"]})
             self.reply(200, body.encode(), "application/json")
         elif "result" in dict(params):
-            is_listing = any(key == "fields" for key, _ in state["submitted"][-1])
-            if is_listing:
+            query = dict(state["submitted"][-1])
+            fields = query.get("fields")
+            products = state.get("products", {"prod-" + name: name for name in FILES})
+            id_filter = query.get(DOWNLOADER.PRODUCT_ID_FIELD)
+            if id_filter:
+                ids = id_filter[9:-1].split(",") if id_filter.startswith("includes(") else [id_filter]
+                products = {p: products[p] for p in ids if p in products}
+            if fields == DOWNLOADER.PRODUCT_ID_FIELD:
+                text = '"Header.ProductId.LimitedString"\r\n' + "".join('"%s"\r\n' % p for p in products)
+                self.reply(200, text.encode(), "text/csv")
+            elif fields:
                 text = "Header.ProductId.LimitedString,Data.DataStorage.DataContainer.FileName\n"
-                text += "".join("prod-%s,%s\n" % (name, name) for name in FILES)
+                text += "".join("%s,%s\n" % (p, name) for p, name in products.items())
                 self.reply(200, text.encode(), "text/csv")
             else:
-                text = "".join(product_xml("prod-" + name, name, data) for name, data in FILES.items())
+                text = "".join(product_xml(p, name, FILES.get(name, b"")) for p, name in products.items())
                 self.reply(200, text.encode(), "application/xml")
         elif state["poll_failures"]:
             status = state["poll_failures"].pop(0)
             self.reply(status, ("error code: %d" % status).encode())
+        elif state.get("job_status"):
+            self.reply(200, json.dumps({"status": state["job_status"], "url": self.path}).encode(), "application/json")
         elif state["polls"] < state["polls_needed"]:
             state["polls"] += 1
             body = json.dumps({"status": "RUNNING", "url": "http://%s/REST?job_id=1" % self.headers["Host"]})
@@ -95,6 +121,9 @@ class FakeEas(http.server.BaseHTTPRequestHandler):
             self.reply(200, body.encode(), "application/json")
 
     def handle_file(self, name):
+        if self.server.state.get("dss_failure"):
+            self.reply(self.server.state["dss_failure"], b"failed")
+            return
         data = FILES[name]
         range_header = self.headers.get("Range")
         if range_header:
@@ -220,6 +249,30 @@ class ParsingTest(unittest.TestCase):
         self.assertEqual([item["name"] for item in DOWNLOADER.parse_file_listing(with_header)], ["a.fits", "b.fits"])
         self.assertEqual([item["name"] for item in DOWNLOADER.parse_file_listing(without_header)], ["a.fits", "b.fits"])
 
+    def test_id_preview_preserves_order_skips_duplicates_and_counts_all_products(self):
+        source = '"Header.ProductId.LimitedString"\r\n"p3"\r\n"p3"\r\n\r\n"p1"\r\n"p2"'
+        self.assertEqual(DOWNLOADER.parse_product_ids(source, 2), (["p3", "p1"], 3))
+        with self.assertRaises(DOWNLOADER.EasError):
+            DOWNLOADER.parse_product_ids("ProductId,FileName\np1,a.fits", 1)
+
+    def test_preview_reads_only_primary_storage_and_preserves_checksum(self):
+        metadata = product_xml("p1", "frame.fits", b"frame").replace(
+            "<Data>", "<Data><PsfModelStorage><DataContainer><FileName>psf.fits</FileName></DataContainer></PsfModelStorage>"
+        )
+        full = DOWNLOADER.describe_product(metadata)
+        self.assertEqual([item["name"] for item in full["files"]], ["psf.fits", "frame.fits"])
+        preview = DOWNLOADER.describe_product(metadata, primary_only=True)
+        self.assertEqual([item["name"] for item in preview["files"]], ["frame.fits"])
+        self.assertEqual(preview["files"][0]["md5"], hashlib.md5(b"frame").hexdigest())
+
+    def test_malformed_csv_is_not_a_successful_empty_listing(self):
+        with self.assertRaises(DOWNLOADER.EasError):
+            DOWNLOADER.parse_file_listing("Header.ProductId.LimitedString\np1")
+        with self.assertRaises(DOWNLOADER.EasError):
+            DOWNLOADER.parse_file_listing("a.fits")
+        self.assertEqual(DOWNLOADER.parse_file_listing('\n\nFileName,ProductId\n"a,b.fits",p1'),
+                         [{"product_id": "p1", "name": "a,b.fits"}])
+
     def test_xml_files_are_written_one_per_product(self):
         documents = DOWNLOADER.split_product_documents(product_xml("p1", "one.fits", b"1") + product_xml("p2", "two.fits", b"2"))
         with tempfile.TemporaryDirectory() as directory:
@@ -315,6 +368,28 @@ class RestFlowTest(FakeServerCase):
         self.assertEqual(len(self.server.state["requests"]), 1)
         self.assertEqual(self.server.state["submitted"], [])
 
+    def test_incomplete_submission_is_never_replayed(self):
+        self.server.state["truncate_once"] = "submit"
+        with self.assertRaises(DOWNLOADER.EasTransientError):
+            DOWNLOADER.run_rest_job(self.session(), self.url("REST?class_name=X"))
+        self.assertEqual(len(self.server.state["requests"]), 1)
+
+    def test_dropped_result_retries_only_that_result(self):
+        self.server.state["truncate_once"] = "result"
+        result = DOWNLOADER.run_rest_job(self.session(), self.url("REST?class_name=X"),
+                                         log=lambda message: None, sleep=lambda s: None)
+        self.assertIn("prod-EUC_A.fits", result)
+        self.assertEqual(len(self.server.state["submitted"]), 1)
+        requests = self.server.state["requests"]
+        self.assertIn("result=1", requests[-1][0])
+        self.assertEqual(requests[-1][0], requests[-2][0])
+
+    def test_invalid_intervals_cannot_trigger_a_busy_poll_loop(self):
+        for interval in (0, -1, float("nan"), float("inf")):
+            with self.assertRaises(DOWNLOADER.EasError):
+                DOWNLOADER.run_rest_job(self.session(), self.url("REST?class_name=X"), poll_interval=interval)
+        self.assertEqual(self.server.state["requests"], [])
+
     def test_bad_credentials_raise_an_auth_error_without_retrying(self):
         session = self.session(password="wrong")
 
@@ -366,6 +441,8 @@ class DownloadTest(FakeServerCase):
         counts = DOWNLOADER.download_files(self.session(), [entry], self.tmp.name, log=lambda message: None)
 
         self.assertEqual(counts["checksum"], 1)
+        self.assertFalse((Path(self.tmp.name) / "EUC_C.fits").exists())
+        self.assertFalse((Path(self.tmp.name) / "EUC_C.fits.part").exists())
 
     def test_missing_remote_file_is_counted_not_fatal(self):
         counts = DOWNLOADER.download_files(
@@ -374,16 +451,27 @@ class DownloadTest(FakeServerCase):
 
         self.assertEqual(counts["missing"], 1)
 
+    def test_dss_failure_does_not_multiply_retry_loops(self):
+        self.server.state["dss_failure"] = 520
+        sleeps = []
+        counts = DOWNLOADER.download_files(
+            self.session(), self.entries(["EUC_A.fits"]), self.tmp.name, log=lambda _: None, sleep=sleeps.append
+        )
+        self.assertEqual(counts["failed"], 1)
+        self.assertEqual(len(self.server.state["requests"]), DOWNLOADER.MAX_ATTEMPTS)
+        self.assertEqual(len(sleeps), DOWNLOADER.MAX_ATTEMPTS - 1)
+        self.assertEqual(self.server.connections, 1)
+
 
 class CommandLineTest(FakeServerCase):
-    def run_main(self, *arguments):
+    def run_main(self, *arguments, log=lambda _: None):
         patched = partial(DOWNLOADER.EasSession, use_tls=False, host_check=lambda host: True, sleep=lambda s: None)
         with patch.object(DOWNLOADER, "EasSession", patched), patch.object(
             DOWNLOADER, "EAS_REST_URL", "http://%s/REST" % self.netloc
         ), patch.object(DOWNLOADER, "BASE_DSS_URL", "http://%s/" % self.netloc), patch.dict(
             os.environ, {"EAS_USERNAME": "user", "EAS_PASSWORD": "secret"}
         ), patch.object(DOWNLOADER.time, "sleep", lambda s: None):
-            return DOWNLOADER.main(list(arguments), log=lambda message: None)
+            return DOWNLOADER.main(list(arguments), log=log)
 
     def test_data_download_runs_one_listing_job_and_one_connection(self):
         data_dir = os.path.join(self.tmp.name, "data")
@@ -442,6 +530,57 @@ class CommandLineTest(FakeServerCase):
         self.run_main("--data_product", "DpdVisCalibratedQuadFrame", "--download", "data", "--max_files", "1", "--data_output_dir", data_dir)
 
         self.assertEqual(len(os.listdir(data_dir)), 1)
+        self.assertEqual(len(self.server.state["submitted"]), 2)
+        self.assertEqual(dict(self.server.state["submitted"][-1])[DOWNLOADER.PRODUCT_ID_FIELD], "prod-EUC_A.fits")
+        self.assertEqual(self.server.connections, 1)
+
+    def test_ten_file_preview_only_resolves_ten_ids_from_a_large_release(self):
+        products = {"id-%05d" % i: "file-%05d.fits" % i for i in range(12057)}
+        self.server.state["products"] = products
+        self.server.state["polls_needed"] = 0
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as progress:
+            code = self.run_main(
+                "--data_product", "DpdVisCalibratedQuadFrame", "--project", "EUCLID",
+                "--query", "Header.DataSetRelease = DR1_R1", "--max_files", "10", "--list_only",
+                log=print,
+            )
+
+        self.assertEqual(code, 0)
+        self.assertIn("10 of 12057", progress.getvalue())
+        self.assertEqual([url.split("/")[-1] for url in out.getvalue().splitlines()], list(products.values())[:10])
+        first, second = map(dict, self.server.state["submitted"])
+        self.assertEqual(first["fields"], DOWNLOADER.PRODUCT_ID_FIELD)
+        self.assertEqual(first["Header.DataSetRelease"], "DR1_R1")
+        self.assertEqual(second[DOWNLOADER.PRODUCT_ID_FIELD], "includes(%s)" % ",".join(list(products)[:10]))
+        self.assertNotIn("fields", second)
+        self.assertEqual(second["make_asy"], "True")
+        self.assertEqual(second["PROJECT"], "EUCLID")
+        self.assertEqual(self.server.connections, 1)
+
+    def test_empty_id_result_skips_file_lookup(self):
+        self.server.state["products"] = {}
+        code = self.run_main("--data_product", "DpdX", "--max_files", "10", "--download", "data", "--list_only")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.server.state["submitted"]), 1)
+
+    def test_rejected_bulk_file_field_keeps_original_filter_for_xml(self):
+        self.server.state["rejected_field"] = DOWNLOADER.DATA_FILE_NAME_FIELD
+        with redirect_stdout(io.StringIO()) as out:
+            code = self.run_main("--data_product", "DpdX", "--query", "Header.DataSetRelease=DR1_R1",
+                                 "--download", "data", "--list_only")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.getvalue().splitlines()), 3)
+        listing, metadata = map(dict, self.server.state["submitted"])
+        self.assertNotIn("fields", metadata)
+        self.assertEqual(metadata["Header.DataSetRelease"], listing["Header.DataSetRelease"])
+
+    def test_terminal_status_and_timeout_never_start_another_job(self):
+        self.server.state["job_status"] = "ABORTED"
+        for timeout in ("300", "1"):
+            self.server.state["submitted"].clear()
+            code = self.run_main("--data_product", "DpdX", "--download", "data", "--job_timeout", timeout)
+            self.assertEqual(code, 1)
+            self.assertEqual(len(self.server.state["submitted"]), 1)
 
     def test_authentication_failure_returns_a_distinct_exit_code(self):
         with patch.dict(os.environ, {"EAS_PASSWORD": "wrong"}):
@@ -462,6 +601,16 @@ class CommandLineTest(FakeServerCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.server.state["submitted"], [])
         self.assertEqual(self.server.connections, 1)
+
+    def test_embedded_preview_checksums_require_no_metadata_query(self):
+        url = self.url("EUC_B.fits")
+        job = {"files": [url], "checksums": {url: "0" * 32}, "download": "data"}
+        with patch.object(DOWNLOADER, "EMBEDDED_JOB", job):
+            code = self.run_main("--data_output_dir", self.tmp.name)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.server.state["submitted"], [])
+        self.assertEqual(len(self.server.state["requests"]), 1)
+        self.assertFalse((Path(self.tmp.name) / "EUC_B.fits").exists())
 
 
 class EmbeddedJobTest(unittest.TestCase):
