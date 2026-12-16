@@ -1989,12 +1989,18 @@
         if (commandDownloadMode !== "xml") {
           lines.push(
             "# One curl run reuses a single connection for the whole list.",
-            "mkdir -p eas-data && cd eas-data",
-            'curl --fail --location --retry 3 --user "$EAS_USERNAME" --config - <<\'EOF\'',
+            "(",
+            "mkdir -p eas-data && cd eas-data &&",
+            'curl --fail-early --fail --location --retry 3 --user "$EAS_USERNAME" --config - <<\'EOF\'',
             "remote-name-all",
-            ...selectedFiles.map((file) => `url = "${file.url}"`),
+          );
+          // One argument per file would exceed the engine's argument limit for large releases.
+          for (const file of selectedFiles) {
+            lines.push(`url = "${file.url}"`);
+          }
+          lines.push(
             "EOF",
-            "cd .."
+            commandDownloadMode === "both" ? ") &&" : ")"
           );
         }
         if (commandDownloadMode !== "data") {

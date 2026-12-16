@@ -256,7 +256,7 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn('let commandDownloadMode = "data";', INDEX_HTML)
         self.assertIn("function updateCommandFormatControls()", INDEX_HTML)
         self.assertIn("function buildShellDownloadCommand(job, selectedFiles)", INDEX_HTML)
-        self.assertIn('curl --fail --location --retry 3 --user "$EAS_USERNAME" --config -', INDEX_HTML)
+        self.assertIn('curl --fail-early --fail --location --retry 3 --user "$EAS_USERNAME" --config -', INDEX_HTML)
         self.assertIn("curl prompts for your password", INDEX_HTML)
         self.assertNotIn('"${EAS_PASSWORD:?Set EAS_PASSWORD first}"', INDEX_HTML)
         self.assertIn('"remote-name-all",', INDEX_HTML)

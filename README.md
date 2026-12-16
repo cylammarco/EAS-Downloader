@@ -60,6 +60,26 @@ search. Above 500 links the page compresses the list with gzip if the ZIP librar
 decodes it using Python's standard library. XML downloads always cover all matching products, including when
 you choose **Both**.
 
+### Reuse a saved file list
+
+If you saved **Shell** with **Data** or **Both**, the standalone Python downloader can read the DSS links
+directly from `eas_download.sh`, including exports from older versions of the page. It reads the complete URL
+block as text and never runs shell commands. Use the file from **Save Script** because the on-screen preview
+omits lines from large lists.
+
+```bash
+# Count saved data links offline without signing in.
+python3 download_eas_script.py --from_shell eas_download.sh --list_only | wc -l
+
+# Download the first file directly from DSS using the interactive password prompt.
+python3 download_eas_script.py --from_shell eas_download.sh --max_files 1 --username USER
+```
+
+Omit `--max_files 1` to download the whole saved selection. This path makes no EAS query. It stops on the
+first authorization failure. The number of DSS links can differ from the number of matching products.
+
+### Authentication and command-line options
+
 The Python script is based on [`download_eas_script.py`](download_eas_script.py). It uses Basic authentication, verifies
 TLS by default, resumes partial `.part` files, checks available MD5 checksums, skips existing files, and reuses one
 connection per host while downloading a list. XML and Both use one metadata job for all matching products.
@@ -93,7 +113,9 @@ CLI options:
 - `--download`: `xml`, `data`, or `both`; default `xml`.
 - `--xml_output_dir`, `--data_output_dir`: output directories; defaults `eas-xml` and `eas-data`.
 - `--max_files`: maximum number of data files; default no limit.
-- `--list_only`: print only data URLs to standard output, with progress on standard error. No XML or data files are saved.
+- `--from_shell PATH`: read a saved Shell export with the standalone downloader. This mode downloads only data.
+- `--list_only`: print only data URLs to standard output, with progress on standard error. Saved shell lists and
+  embedded Python data lists need no credentials or network access. No XML or data files are saved.
 - `--poll_interval`: initial asynchronous job poll interval in seconds; default `2`.
 - `--job_timeout`: job timeout in seconds; default `3600`.
 - `--insecure`: disable TLS verification for EAS and DSS connections.

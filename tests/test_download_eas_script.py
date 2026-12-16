@@ -604,6 +604,29 @@ class CommandLineTest(FakeServerCase):
         self.assertEqual(self.server.state["submitted"], [])
         self.assertEqual(self.server.connections, 1)
 
+    def write_shell_export(self):
+        script = Path(self.tmp.name) / "eas_download.sh"
+        lines = ['url = "%s"' % self.url(name) for name in FILES]
+        script.write_text("\n".join(["remote-name-all", *lines, "EOF", "cd .."]))
+        return str(script)
+
+    def test_saved_shell_export_downloads_data_over_one_connection_without_a_query(self):
+        output = Path(self.tmp.name) / "data"
+        code = self.run_main("--from_shell", self.write_shell_export(), "--data_output_dir", str(output))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.server.state["submitted"], [])
+        self.assertEqual(self.server.connections, 1)
+        for name, data in FILES.items():
+            self.assertEqual((output / name).read_bytes(), data)
+
+    def test_saved_shell_export_stops_on_first_authorization_failure(self):
+        self.server.state["dss_failure"] = 403
+        with redirect_stderr(io.StringIO()):
+            code = self.run_main("--from_shell", self.write_shell_export(), "--data_output_dir", self.tmp.name)
+        self.assertEqual(code, 2)
+        self.assertEqual(len(self.server.state["requests"]), 1)
+        self.assertEqual(self.server.state["submitted"], [])
+
     def test_embedded_preview_checksums_require_no_metadata_query(self):
         url = self.url("EUC_B.fits")
         job = {"files": [url], "checksums": {url: "0" * 32}, "download": "data"}
@@ -626,6 +649,47 @@ class CommandLineTest(FakeServerCase):
 
 
 class EmbeddedJobTest(unittest.TestCase):
+    def test_saved_lists_print_offline_without_a_login(self):
+        urls = [DOWNLOADER.dss_url(name) for name in FILES]
+        packed = base64.b64encode(gzip.compress("\n".join(urls).encode())).decode()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(DOWNLOADER, "resolve_credentials") as login, patch.object(
+            DOWNLOADER, "EasSession"
+        ) as connect:
+            script = Path(tmp) / "eas_download.sh"
+            script.write_text(
+                "# Old Shell / Data export\r\ncurl --config - <<'EOF'\r\nremote-name-all\r\n"
+                + "".join('url = "%s"\r\n' % url for url in urls) + "EOF\r\ncd .."
+            )
+            for job, flags in [
+                (None, ["--from_shell", str(script)]),
+                ({"files_gzip": packed, "download": "data"}, []),
+                ({"files": urls, "download": "both"}, []),
+            ]:
+                output = io.StringIO()
+                with patch.object(DOWNLOADER, "EMBEDDED_JOB", job), redirect_stdout(output):
+                    self.assertEqual(DOWNLOADER.main(flags + ["--list_only", "--max_files", "2"]), 0)
+                self.assertEqual(output.getvalue().splitlines(), urls[:2])
+            login.assert_not_called()
+            connect.assert_not_called()
+
+    def test_incomplete_or_invalid_shell_exports_never_trigger_a_query(self):
+        url = DOWNLOADER.dss_url("frame.fits")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(DOWNLOADER, "resolve_credentials") as login:
+            script = Path(tmp) / "eas_download.sh"
+            for content in (
+                "", "remote-name-all\nEOF", 'remote-name-all\nurl = "%s"\n' % url,
+                'remote-name-all\nurl = "%s"\n... preview truncated\nEOF' % url,
+                'remote-name-all\nurl = "https://example.org/file"\nEOF',
+                'remote-name-all\nurl = "https://user@euclidsoc.esac.esa.int/frame.fits"\nEOF',
+                'remote-name-all\nurl = "%s?extra=1"\nEOF' % url,
+            ):
+                script.write_text(content)
+                with self.assertRaisesRegex(SystemExit, "Cannot read saved file list"):
+                    DOWNLOADER.main(["--from_shell", str(script)])
+            with self.assertRaisesRegex(SystemExit, "data files only"):
+                DOWNLOADER.main(["--from_shell", str(script), "--download", "both"])
+            login.assert_not_called()
+
     def test_embedded_job_supplies_defaults(self):
         with patch.object(DOWNLOADER, "EMBEDDED_JOB", {"data_product": "DpdX", "query": "A=1", "project": "TEST", "download": "both"}):
             args = DOWNLOADER.build_parser().parse_args([])

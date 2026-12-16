@@ -196,6 +196,29 @@ test("a compressed full listing keeps all URLs without another search", async t 
   assert.equal(requests.length, 1);
 });
 
+test("an offline Shell export of 127,712 files can be read by Python without another login or search", async t => {
+  const products = Array.from({ length: 127712 }, (_, i) => "vis-" + i);
+  const { page, requests } = await openPage(t, () => ({ body: listing(products) }), "");
+  page.setDefaultTimeout(15000);
+  await submit(page);
+  await page.context().setOffline(true);
+  await page.click("#commandFormatShellBtn");
+  const [download] = await Promise.all([page.waitForEvent("download"), page.click("#saveScriptBtn")]);
+  assert.equal(download.suggestedFilename(), "eas_download.sh");
+  const saved = await download.path();
+  const script = fs.readFileSync(saved, "utf8");
+  assert.doesNotMatch(script, /dummy-browser-password|fixture|\/REST\?/);
+  assert.match(script, /--fail-early/);
+  assert.equal(requests.length, 1);
+  const check = spawnSync("python3",
+    [path.join(root, "download_eas_script.py"), "--from_shell", saved, "--list_only"],
+    { encoding: "utf8", env: { PATH: process.env.PATH }, timeout: 10000, maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(check.status, 0, check.stderr);
+  const urls = check.stdout.trimEnd().split("\n");
+  assert.equal(urls.length, products.length);
+  assert.ok(urls.every((url, i) => url === "https://euclidsoc.esac.esa.int/" + products[i] + ".fits"));
+});
+
 test("the largest preview fits one metadata request, larger limits keep one bulk request", async t => {
   const longIds = Array.from({ length: 25 }, (_, n) => String(n).padStart(296, "x"));
   const replies = [

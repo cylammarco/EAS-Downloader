@@ -531,6 +531,26 @@ def resolve_credentials(args):
     return username, password
 
 
+def read_shell_urls(path):
+    """Read the DSS URL block saved by the page without executing any shell commands."""
+    urls = []
+    with open(path, encoding="utf-8-sig") as source:
+        for line in source:
+            if line.strip() == "remote-name-all":
+                break
+        for line in source:
+            line = line.strip()
+            if line == "EOF":
+                if urls:
+                    return urls
+                break
+            match = re.fullmatch(r'url = "([^"\s?#\\]+)"', line)
+            if not match or not match[1].startswith(BASE_DSS_URL) or match[1].endswith("/"):
+                raise ValueError("Invalid DSS file URL in the saved shell script.")
+            urls.append(match[1])
+    raise ValueError("No complete DSS file list found. Use Shell, Data and Save Script on the results page.")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--username", help="Cosmos or EAS username (default: $EAS_USERNAME)")
@@ -541,11 +561,12 @@ def build_parser():
         default="",
         help="Optional product query, e.g. 'Header.DataSetRelease=DR1_R1'. Empty matches all products.",
     )
-    parser.add_argument("--download", choices=("xml", "data", "both"), default="xml", help="What to retrieve (default: xml)")
+    parser.add_argument("--from_shell", metavar="PATH", help="Reuse DSS links from a saved eas_download.sh without querying EAS")
+    parser.add_argument("--download", choices=("xml", "data", "both"), help="What to retrieve (default: xml, data with --from_shell)")
     parser.add_argument("--xml_output_dir", default="eas-xml", help="Directory for XML output (default: eas-xml)")
     parser.add_argument("--data_output_dir", default="eas-data", help="Directory for DSS data output (default: eas-data)")
     parser.add_argument("--max_files", type=int, default=0, help="Stop after this many data files (default: no limit)")
-    parser.add_argument("--list_only", action="store_true", help="Run the query and print the file list without downloading")
+    parser.add_argument("--list_only", action="store_true", help="Print file URLs without downloading. Saved lists work offline.")
     parser.add_argument("--poll_interval", type=float, default=2.0, help="Initial job poll interval in seconds (default: 2)")
     parser.add_argument("--job_timeout", type=int, default=3600, help="Give up on an EAS job after this many seconds")
     parser.add_argument("--insecure", action="store_true", help="Skip TLS certificate verification")
@@ -616,6 +637,16 @@ def main(argv=None, files=None, log=print):
     args = build_parser().parse_args(argv)
     if args.max_files < 0:
         raise SystemExit("--max_files must be positive or zero for no limit.")
+    if args.from_shell is not None:
+        if files is not None or EMBEDDED_JOB or args.data_product or args.query or args.download in ("xml", "both"):
+            raise SystemExit("--from_shell is for data files only. Use the standalone downloader without a query.")
+        try:
+            files = read_shell_urls(args.from_shell)
+        except (OSError, ValueError) as error:
+            raise SystemExit("Cannot read saved file list: %s" % error)
+        args.download = "data"
+    elif args.download is None:
+        args.download = "xml"
     if args.list_only and log is print:
         # Keep the output usable as a list of URLs, even when jobs need polling.
         log = lambda message: print(message, file=sys.stderr)
@@ -626,17 +657,30 @@ def main(argv=None, files=None, log=print):
             packed = base64.b64decode(EMBEDDED_JOB["files_gzip"])
             files = gzip.decompress(packed).decode("utf-8").splitlines()
         checksums = EMBEDDED_JOB.get("checksums", {})
-    if not args.data_product and (files is None or args.download in ("xml", "both")):
-        raise SystemExit("--data_product is required.")
-    username, password = resolve_credentials(args)
-    session = EasSession(username, password, verify_ssl=not args.insecure)
     want_xml = args.download in ("xml", "both") and not args.list_only
     want_data = args.download in ("data", "both")
+    if not args.data_product and (files is None or want_xml):
+        raise SystemExit("--data_product is required.")
+    if files is not None:
+        if args.max_files:
+            files = files[:args.max_files]
+        if args.list_only:
+            for url in files:
+                print(url)
+            return 0
+    username, password = resolve_credentials(args)
+    session = EasSession(username, password, verify_ssl=not args.insecure)
 
     try:
         if files is None:
             entries, product_count = collect_files(session, args, log)
             log("Found %d product(s) and %d data file(s)" % (product_count, len(entries)))
+            if args.max_files:
+                entries = entries[:args.max_files]
+            if args.list_only:
+                for entry in entries:
+                    print(entry["url"])
+                return 0
         else:
             entries = [{"url": url, "md5": checksums.get(url)} for url in files]
             if want_xml:
@@ -650,12 +694,6 @@ def main(argv=None, files=None, log=print):
                     )
                 )
                 save_xml_products(documents, args.xml_output_dir, args.data_product, log)
-        if args.max_files > 0:
-            entries = entries[: args.max_files]
-        if args.list_only:
-            for entry in entries:
-                print(entry["url"])
-            return 0
         if not want_data:
             return 0
         if not entries:
