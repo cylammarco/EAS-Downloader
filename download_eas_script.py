@@ -63,6 +63,10 @@ class EasAuthError(EasError):
     """Credentials were refused; retrying would only risk a lockout."""
 
 
+class EasTransientError(EasError):
+    """A temporary HTTP or network failure exhausted safe read retries."""
+
+
 # ── Query construction ───────────────────────────────────────────────────────
 
 
@@ -156,7 +160,7 @@ class EasSession(object):
             self.connections_opened += 1
         return self._connection
 
-    def open(self, url, headers=None):
+    def open(self, url, headers=None, retry_transient=True):
         """Send a GET and return the response; the caller must read it completely."""
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname or ""
@@ -189,6 +193,8 @@ class EasSession(object):
             except (http.client.HTTPException, OSError) as error:
                 last_error = error
                 self.close()
+                if not retry_transient:
+                    raise EasTransientError("Temporary network error requesting %s: %s" % (host, error)) from error
                 if attempt > 1:
                     self._sleep(RETRY_DELAY * (attempt - 1))
                 continue
@@ -198,14 +204,17 @@ class EasSession(object):
                 raise EasAuthError("HTTP %d from %s: authorization refused. %s" % (response.status, host, detail))
             if response.status >= 500 or response.status == 429:
                 response.read()
-                last_error = EasError("HTTP %d from %s" % (response.status, host))
+                last_error = EasTransientError("HTTP %d from %s" % (response.status, host))
+                if not retry_transient:
+                    self.close()
+                    raise last_error
                 self._sleep(RETRY_DELAY * attempt)
                 continue
             return response
-        raise EasError("Request to %s failed after %d attempts: %s" % (host, MAX_ATTEMPTS, last_error))
+        raise EasTransientError("Request to %s failed after %d attempts: %s" % (host, MAX_ATTEMPTS, last_error))
 
-    def read_text(self, url):
-        response = self.open(url)
+    def read_text(self, url, retry_transient=True):
+        response = self.open(url, retry_transient=retry_transient)
         body = response.read().decode("utf-8", "replace")
         if response.status != 200:
             raise EasError("HTTP %d from %s: %s" % (response.status, url.split("?", 1)[0], body[:300].strip()))
@@ -232,7 +241,9 @@ def parse_job(text):
 def run_rest_job(session, url, poll_interval=2.0, max_interval=15.0, timeout=3600, log=print, sleep=None):
     """Submit an async job, poll with backoff, and return the finished result text."""
     sleep = sleep or (lambda seconds: time.sleep(seconds))
-    text = session.read_text(url)
+    # Starting an async query is not safe to retry: a lost response may still
+    # leave a server-side job running. Poll/result GETs can be retried safely.
+    text = session.read_text(url, retry_transient=False)
     job = parse_job(text)
     if job is None:
         return text
@@ -496,7 +507,7 @@ def collect_files(session, args, log):
             files = parse_file_listing(text)
             product_ids = set(item["product_id"] for item in files if item["product_id"])
             return [{"url": dss_url(item["name"]), "md5": None} for item in files], len(product_ids) or len(files)
-        except EasAuthError:
+        except (EasAuthError, EasTransientError):
             raise
         except EasError as error:
             log("File-name lookup failed (%s); falling back to full metadata XML." % error)

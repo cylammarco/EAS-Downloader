@@ -16,7 +16,8 @@ Supported operators: `=`, `!=`, `>`, `>=`, `<`, `<=`, and `like`. The query buil
 filter only on fields it indexes.
 
 Run Query submits an asynchronous EAS REST job. It first requests product IDs and data file names in CSV. If that listing
-fails for a reason other than authentication or cancellation, the page retries with one full metadata XML job. REST
+is unsupported or returns an unusable format, the page retries with one full metadata XML job. Transient HTTP/network
+failures retry the same safe poll/result request and do not start a duplicate query. REST
 queries have no DbView 10,000-row limit. **Maximum Number of Files** optionally trims results in the browser after EAS
 returns them; blank means no limit. Large matches can take longer while EAS prepares the complete result; add an indexed
 condition to narrow the query. Results show 500 files at a time, with a button to reveal more.
@@ -35,7 +36,8 @@ downloads always cover all matching products.
 The Python script is based on [`download_eas_script.py`](download_eas_script.py). It uses Basic authentication, verifies
 TLS by default, resumes partial `.part` files, checks available MD5 checksums, skips existing files, and reuses one
 connection per host while downloading a list. It uses one asynchronous REST job for a data-file listing or XML metadata.
-If the listing is unavailable, it falls back to full product metadata.
+If EAS rejects the listing format, it falls back to full product metadata. Transient failures retry safe poll/result reads and
+stop without submitting a duplicate metadata job.
 
 Set `EAS_USERNAME` in your environment or provide `--username`. The Python script reads `EAS_PASSWORD` if set and
 otherwise prompts securely. Generated shell commands use curl's interactive password prompt. The CLI has no password

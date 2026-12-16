@@ -67,6 +67,10 @@ class FakeEas(http.server.BaseHTTPRequestHandler):
         params = parse_qsl(parts.query, keep_blank_values=True)
         job_id = dict(params).get("job_id")
         if job_id is None:
+            if state["submission_failures"]:
+                status = state["submission_failures"].pop(0)
+                self.reply(status, ("error code: %d" % status).encode())
+                return
             state["submitted"].append(params)
             body = json.dumps({"status": "RUNNING", "url": "http://%s/REST?job_id=1" % self.headers["Host"]})
             self.reply(200, body.encode(), "application/json")
@@ -79,6 +83,9 @@ class FakeEas(http.server.BaseHTTPRequestHandler):
             else:
                 text = "".join(product_xml("prod-" + name, name, data) for name, data in FILES.items())
                 self.reply(200, text.encode(), "application/xml")
+        elif state["poll_failures"]:
+            status = state["poll_failures"].pop(0)
+            self.reply(status, ("error code: %d" % status).encode())
         elif state["polls"] < state["polls_needed"]:
             state["polls"] += 1
             body = json.dumps({"status": "RUNNING", "url": "http://%s/REST?job_id=1" % self.headers["Host"]})
@@ -113,7 +120,14 @@ class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 class FakeServerCase(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingServer(("127.0.0.1", 0), FakeEas)
-        self.server.state = {"requests": [], "submitted": [], "polls": 0, "polls_needed": 2}
+        self.server.state = {
+            "requests": [],
+            "submitted": [],
+            "polls": 0,
+            "polls_needed": 2,
+            "submission_failures": [],
+            "poll_failures": [],
+        }
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.netloc = "127.0.0.1:%d" % self.server.server_address[1]
@@ -276,6 +290,31 @@ class RestFlowTest(FakeServerCase):
         self.assertEqual(self.server.state["polls"], 2)
         self.assertEqual(self.server.connections, 1)
 
+    def test_transient_poll_failure_retries_same_job_without_new_submission(self):
+        self.server.state["poll_failures"] = [520]
+        session = self.session()
+
+        text = DOWNLOADER.run_rest_job(
+            session,
+            self.url("REST?class_name=X"),
+            log=lambda message: None,
+            sleep=lambda seconds: None,
+        )
+
+        self.assertIn("prod-EUC_A.fits", text)
+        self.assertEqual(len(self.server.state["submitted"]), 1)
+        self.assertEqual(self.server.connections, 1)
+
+    def test_async_job_submission_is_not_retried_after_transient_failure(self):
+        self.server.state["submission_failures"] = [520]
+        session = self.session()
+
+        with self.assertRaises(DOWNLOADER.EasTransientError):
+            DOWNLOADER.run_rest_job(session, self.url("REST?class_name=X"), log=lambda message: None)
+
+        self.assertEqual(len(self.server.state["requests"]), 1)
+        self.assertEqual(self.server.state["submitted"], [])
+
     def test_bad_credentials_raise_an_auth_error_without_retrying(self):
         session = self.session(password="wrong")
 
@@ -361,6 +400,18 @@ class CommandLineTest(FakeServerCase):
         self.assertEqual(submitted["Header.DataSetRelease"], "DR1_R1")
         self.assertEqual(submitted["PROJECT"], "EUCLID")
         self.assertEqual(self.server.connections, 1)
+
+    def test_transient_listing_failure_does_not_submit_full_xml_fallback(self):
+        self.server.state["poll_failures"] = [520, 520, 520]
+
+        code = self.run_main(
+            "--data_product", "DpdVisCalibratedQuadFrame", "--query", "Header.DataSetRelease = DR1_R1",
+            "--download", "data", "--list_only",
+        )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.server.state["submitted"]), 1)
+        self.assertIn("fields", dict(self.server.state["submitted"][0]))
 
     def test_both_mode_saves_xml_and_data_from_a_single_metadata_job(self):
         xml_dir = os.path.join(self.tmp.name, "xml")
