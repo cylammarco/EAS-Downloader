@@ -24,6 +24,20 @@ SPEC.loader.exec_module(DOWNLOADER)
 
 GOOD_AUTH = "Basic " + __import__("base64").b64encode(b"user:secret").decode()
 FILES = {"EUC_A.fits": b"A" * 5000, "EUC_B.fits": b"B" * 3000, "EUC_C.fits": b"C" * 100}
+SHE_PRODUCT = "DpdSheMetaCalFinalCatalog"
+SHE_QUERY = "Header.PlanId=SHE_EmpiricalCalibMetaCal_EUCLID_1.0.6-DATA_RELEASE-example-PLAN-000002"
+
+
+def she_xml(product_id, name, content):
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<she:DpdSheMetaCalFinalCatalog xmlns:she="urn:she">'
+        "<Header><ProductId><LimitedString>%s</LimitedString></ProductId></Header>"
+        '<Data><Measurements><DataStorage><DataContainer checksumMethod="MD5" checksumValue="%s">'
+        "<FileName>%s</FileName></DataContainer></DataStorage></Measurements></Data>"
+        "<Parameters><Parameter><Files><FileName>settings.xml</FileName></Files></Parameter></Parameters>"
+        "</she:DpdSheMetaCalFinalCatalog>" % (product_id, hashlib.md5(content).hexdigest(), name)
+    )
 
 
 def product_xml(product_id, file_name, content):
@@ -102,12 +116,16 @@ class FakeEas(http.server.BaseHTTPRequestHandler):
             if fields == DOWNLOADER.PRODUCT_ID_FIELD:
                 text = '"Header.ProductId.LimitedString"\r\n' + "".join('"%s"\r\n' % p for p in products)
                 self.reply(200, text.encode(), "text/csv")
+            elif fields and ":" not in fields:
+                text = fields + "\n" + "".join('"%s"\n' % name for name in products.values())
+                self.reply(200, text.encode(), "text/csv")
             elif fields:
-                text = "Header.ProductId.LimitedString,Data.DataStorage.DataContainer.FileName\n"
+                text = fields.replace(":", ",") + "\n"
                 text += "".join("%s,%s\n" % (p, name) for p, name in products.items())
                 self.reply(200, text.encode(), "text/csv")
             else:
-                text = "".join(product_xml(p, name, FILES.get(name, b"")) for p, name in products.items())
+                describe = she_xml if query.get("class_name") == SHE_PRODUCT else product_xml
+                text = "".join(describe(p, name, FILES.get(name, b"")) for p, name in products.items())
                 self.reply(200, text.encode(), "application/xml")
         elif state["poll_failures"]:
             status = state["poll_failures"].pop(0)
@@ -184,6 +202,25 @@ class FakeServerCase(unittest.TestCase):
 
 
 class QueryConstructionTest(unittest.TestCase):
+    def test_metadata_strategy_is_scoped_to_exact_ids_and_she_plan_filters(self):
+        lookup = DOWNLOADER.lookup_strategy
+        self.assertEqual(lookup(SHE_PRODUCT, SHE_QUERY, 0), "metadata")
+        self.assertEqual(lookup(SHE_PRODUCT, SHE_QUERY, 10), "preview")
+        self.assertEqual(lookup(SHE_PRODUCT, SHE_QUERY, 200, "table"), "table")
+        self.assertEqual(lookup(SHE_PRODUCT, SHE_QUERY, 10, "links"), "links")
+        self.assertEqual(lookup("DpdVisCalibratedQuadFrame", SHE_QUERY, 0), "table")
+        self.assertEqual(lookup("DpdVisCalibratedQuadFrame", "Header.ProductId.LimitedString=prod-1", 10), "metadata")
+        for query in ("", "Header.PlanId!=ABC", "Header.PlanId like SHE%", "Header.PlanId=includes(a,b)",
+                      "Header.DataSetRelease=DR1_R1"):
+            with self.subTest(query=query):
+                self.assertEqual(lookup(SHE_PRODUCT, query, 0), "table")
+
+    def test_product_specific_fields_also_work_without_a_local_catalogue(self):
+        self.assertEqual(DOWNLOADER.primary_file_field(SHE_PRODUCT), "Data.Measurements.DataStorage.DataContainer.FileName")
+        with patch.object(DOWNLOADER, "EMBEDDED_JOB", {"data_product": "DpdExample", "file_field": "Data.Model.FileName"}):
+            self.assertEqual(DOWNLOADER.primary_file_field("DpdExample"), "Data.Model.FileName")
+            self.assertEqual(DOWNLOADER.primary_file_field("DpdVisCalibratedQuadFrame"), DOWNLOADER.DATA_FILE_NAME_FIELD)
+
     def test_spaces_around_equals_are_accepted(self):
         url = DOWNLOADER.build_metadata_url("DpdVisCalibratedQuadFrame", "Header.DataSetRelease = DR1_R1", "EUCLID")
 
@@ -234,6 +271,30 @@ class QueryConstructionTest(unittest.TestCase):
 
 
 class ParsingTest(unittest.TestCase):
+    def test_one_column_listing_with_or_without_header(self):
+        for header in ("", "FileName\n", DOWNLOADER.SHE_FILE_NAME_FIELD + "\n"):
+            files = DOWNLOADER.parse_file_listing(header + '"a,b.fits"\na.fits\na.fits\n', links_only=True)
+            self.assertEqual([item["name"] for item in files], ["a,b.fits", "a.fits"])
+            self.assertEqual([item["product_id"] for item in files], ["", ""])
+        with self.assertRaises(DOWNLOADER.EasError):
+            DOWNLOADER.parse_file_listing("wrong,columns\n", links_only=True)
+
+    def test_streaming_xml_handles_split_declarations_utf8_and_concatenated_products(self):
+        a = she_xml("p1", "café.fits", b"a")
+        b = she_xml("p2", "two.fits", b"b")
+        for chunk_size in (1, 3, 7, 121, 1024):
+            with self.subTest(chunk_size=chunk_size), patch.object(DOWNLOADER, "CHUNK_SIZE", chunk_size):
+                products = DOWNLOADER.read_product_reply(io.BytesIO((a + b + b.split("\n", 1)[1]).encode()))
+                self.assertEqual([p["product_id"] for p in products], ["p1", "p2", "p2"])
+                self.assertEqual([f["name"] for p in products for f in p["files"]], ["café.fits", "two.fits", "two.fits"])
+                self.assertEqual(products[0]["files"][0]["md5"], hashlib.md5(b"a").hexdigest())
+
+    def test_streaming_xml_rejects_incomplete_or_login_responses(self):
+        for value in ("<html>login</html>", she_xml("id", "x", b"")[:-4], "<broken>", "<prod><a></prod>"):
+            with self.subTest(value=value[:15]), self.assertRaises(DOWNLOADER.EasError):
+                DOWNLOADER.read_product_reply(io.BytesIO(value.encode()))
+        self.assertEqual(DOWNLOADER.read_product_reply(io.BytesIO(b'{"status":"RUNNING"}')), '{"status":"RUNNING"}')
+
     def test_concatenated_documents_are_split_and_described(self):
         text = product_xml("p1", "one.fits", b"1") + product_xml("p2", "two.fits", b"2")
 
@@ -248,7 +309,10 @@ class ParsingTest(unittest.TestCase):
         with_header = "Header.ProductId.LimitedString,Data.DataStorage.DataContainer.FileName\np1,a.fits\np2,a.fits\np3,b.fits\n"
         without_header = "p1,a.fits\np2,b.fits\n"
 
-        self.assertEqual([item["name"] for item in DOWNLOADER.parse_file_listing(with_header)], ["a.fits", "b.fits"])
+        product_ids = set()
+        files = DOWNLOADER.parse_file_listing(with_header, product_ids=product_ids)
+        self.assertEqual([item["name"] for item in files], ["a.fits", "b.fits"])
+        self.assertEqual(product_ids, {"p1", "p2", "p3"})
         self.assertEqual([item["name"] for item in DOWNLOADER.parse_file_listing(without_header)], ["a.fits", "b.fits"])
 
     def test_id_preview_preserves_order_skips_duplicates_and_counts_all_products(self):
@@ -474,6 +538,41 @@ class CommandLineTest(FakeServerCase):
             os.environ, {"EAS_USERNAME": "user", "EAS_PASSWORD": "secret"}
         ), patch.object(DOWNLOADER.time, "sleep", lambda s: None):
             return DOWNLOADER.main(list(arguments), log=log)
+
+    def test_she_plan_streams_7000_products_in_one_filtered_job(self):
+        self.server.state["products"] = {"she-%d" % i: "catalogue-%d.fits" % i for i in range(7000)}
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = self.run_main("--data_product", SHE_PRODUCT, "--query", SHE_QUERY, "--download", "data", "--list_only")
+        self.assertEqual(code, 0)
+        self.assertEqual(output.getvalue().splitlines(), [self.url(name) for name in self.server.state["products"].values()])
+        self.assertEqual(self.server.connections, 1)
+        self.assertEqual(len(self.server.state["submitted"]), 1)
+        self.assertEqual(dict(self.server.state["submitted"][0]), {
+            "class_name": SHE_PRODUCT, "Header.PlanId": SHE_QUERY.split("=")[1], "make_asy": "True", "PROJECT": "EUCLID"
+        })
+
+    def test_she_table_and_links_modes_request_the_measurement_filename(self):
+        for mode in ("table", "links"):
+            with self.subTest(mode=mode), redirect_stdout(io.StringIO()) as output:
+                code = self.run_main("--data_product", SHE_PRODUCT, "--query", SHE_QUERY, "--lookup", mode,
+                                     "--download", "data", "--list_only", "--max_files", "2")
+                self.assertEqual(code, 0)
+                fields = dict(self.server.state["submitted"][-1])["fields"]
+                expected = (DOWNLOADER.PRODUCT_ID_FIELD + ":" if mode == "table" else "") + DOWNLOADER.SHE_FILE_NAME_FIELD
+                self.assertEqual(fields, expected)
+                self.assertEqual(output.getvalue().splitlines(), [self.url(name) for name in list(FILES)[:2]])
+        self.assertEqual(len(self.server.state["submitted"]), 2)
+
+    def test_dbview_links_skip_rest_and_download_over_one_connection(self):
+        path = Path(self.tmp.name) / "links.txt"
+        path.write_text("\r\n".join(self.url(name) for name in list(FILES) * 2))
+        self.assertEqual(self.run_main("--from_list", str(path), "--data_output_dir", self.tmp.name), 0)
+        self.assertEqual(self.server.connections, 1)
+        self.assertEqual(self.server.state["submitted"], [])
+        self.assertEqual(len(self.server.state["requests"]), len(FILES))
+        for name, data in FILES.items():
+            self.assertEqual((path.parent / name).read_bytes(), data)
 
     def test_data_download_runs_one_listing_job_and_one_connection(self):
         data_dir = os.path.join(self.tmp.name, "data")

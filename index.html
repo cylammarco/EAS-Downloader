@@ -821,8 +821,28 @@
         margin: 0.2rem 0 0;
       }
 
+      .lookup-row {
+        display: grid;
+        grid-template-columns: minmax(15rem, 1fr) 2fr;
+        align-items: center;
+        gap: 1rem;
+      }
+
+      .file-import {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.7rem;
+      }
+
+      .file-import input {
+        flex: 1 1 16rem;
+        min-width: 0;
+      }
+
       @media (max-width: 760px) {
-        .builder-row {
+        .builder-row,
+        .lookup-row {
           grid-template-columns: 1fr;
         }
       }
@@ -879,6 +899,22 @@
         .footer-inner {
           align-items: center;
           min-height: 0;
+        }
+      }
+
+      @media (max-width: 420px) {
+        .header-inner, .brand-cluster {
+          gap: 0.55rem;
+        }
+
+        .brand-logos img {
+          height: 36px;
+        }
+
+        .brand-name {
+          font-size: 1rem;
+          line-height: 1.15;
+          white-space: normal;
         }
       }
 
@@ -985,6 +1021,7 @@
                 name="maximumFiles"
                 type="number"
                 min="1"
+                max="9007199254740991"
                 step="1"
                 placeholder="No limit"
                 inputmode="numeric"
@@ -1006,6 +1043,7 @@
                 name="query"
                 placeholder="Leave empty to match all files, or enter, e.g., Header.DataSetRelease=DR1_R1"
               ></textarea>
+              <p class="hint">Join conditions with <code>&amp;</code>. Leave blank to match all products of this type.</p>
             </div>
 
             <details id="queryBuilder" class="query-builder">
@@ -1048,10 +1086,35 @@
             </details>
           </div>
 
-          <p class="hint">
-            Leave query empty to match all files. Otherwise use field/operator/value expressions joined by
-            <code>&amp;</code>. <span id="fileLimitHint"></span>
-          </p>
+          <div class="lookup-row">
+            <div class="field">
+              <label for="lookupMode">REST file lookup</label>
+              <select id="lookupMode" aria-describedby="fileLimitHint">
+                <option value="auto">Automatic</option>
+                <option value="links">Filenames only</option>
+                <option value="table">Product IDs and filenames</option>
+              </select>
+            </div>
+            <p class="hint" id="fileLimitHint" aria-live="polite"></p>
+          </div>
+
+          <details class="query-builder" id="fileTools">
+            <summary>DbView export or saved file list</summary>
+            <div class="query-builder-body">
+              <p class="hint">
+                For up to 10,000 products, try DbView’s FITS link export with the current filters. Sign in there if prompted.
+                DbView may include auxiliary files. For larger searches, use Run Query to avoid truncation.
+              </p>
+              <div class="file-import">
+                <button id="dbViewExportBtn" type="button" class="ghost-btn">Open DbView FITS export ↗</button>
+                <label for="fileListInput">Load file lists</label>
+                <input id="fileListInput" type="file" multiple aria-describedby="importHint" />
+              </div>
+              <p id="importHint" class="hint">Choose exported text files (one DSS link per line) or saved
+                eas_download.sh scripts. The page combines the lists and removes duplicates locally.
+                No script runs and no EAS request is made.</p>
+            </div>
+          </details>
 
           <div class="actions">
             <button id="resumeQueryBtn" class="primary-btn" type="button" hidden>Resume Query</button>
@@ -1192,6 +1255,9 @@
       const WIDTH_KEY_STEP = 40;
       const PRODUCT_ID_FIELD = "Header.ProductId.LimitedString";
       const DATA_FILE_NAME_FIELD = "Data.DataStorage.DataContainer.FileName";
+      const SHE_FILE_NAME_FIELD = "Data.Measurements.DataStorage.DataContainer.FileName";
+      const SHE_CATALOGUE = /^DpdShe(?:(?:MetaCal|LensMc|Generic)(?:Final|Raw)|Observation)Catalog$/;
+      const DBVIEW_ROW_LIMIT = 10000;
       const MATCH_ALL_PRODUCT_ID_FILTER_KEY = `${PRODUCT_ID_FIELD}!`;
       const MATCH_ALL_PRODUCT_ID_FILTER_VALUE = '""';
       const OPERATOR_SUFFIXES = { "=": "", "!=": "!", ">=": ".ge", ">": ".gt", "<=": ".le", "<": ".lt" };
@@ -1236,6 +1302,9 @@
       const dataProductDocLink = document.getElementById("dataProductDocLink");
       const queryInput = document.getElementById("query");
       const maximumFilesInput = document.getElementById("maximumFiles");
+      const lookupModeInput = document.getElementById("lookupMode");
+      const dbViewExportBtn = document.getElementById("dbViewExportBtn");
+      const fileListInput = document.getElementById("fileListInput");
       const saveScriptBtn = document.getElementById("saveScriptBtn");
       const showMoreBtn = document.getElementById("showMoreBtn");
       const widthHandle = document.getElementById("widthHandle");
@@ -1293,6 +1362,7 @@
           dataProductTypeInput,
           dataProductInput,
           maximumFilesInput,
+          lookupModeInput,
           queryInput,
           saveQueryBtn,
           togglePasswordBtn,
@@ -1303,6 +1373,7 @@
         ].forEach((input) => {
           input.disabled = disabled;
         });
+        dbViewExportBtn.disabled = fileListInput.disabled = disabled || Boolean(interruptedQuery);
         updateBuilderSelection();
       }
 
@@ -1563,14 +1634,159 @@
         return targetUrl.toString().replace(/%28/g, "(").replace(/%29/g, ")").replace(/%2C/g, ",").replace(/%3A/g, ":");
       }
 
-      function buildDownloadableFileLookupUrl(dataProduct, rawQuery, project) {
+      function primaryFileField(dataProduct, fields = []) {
+        if (SHE_CATALOGUE.test(dataProduct)) {
+          return SHE_FILE_NAME_FIELD;
+        }
+        const paths = fields.map(([path]) => path).filter(path => path.startsWith("Data.") && path.endsWith(".FileName"));
+        if (paths.includes(DATA_FILE_NAME_FIELD)) {
+          return DATA_FILE_NAME_FIELD;
+        }
+        if (paths.includes("Data.DataContainer.FileName")) {
+          return "Data.DataContainer.FileName";
+        }
+        return paths.length === 1 ? paths[0] : DATA_FILE_NAME_FIELD;
+      }
+
+      function lookupStrategy(dataProduct, query, maximumFiles, mode) {
+        if (mode !== "auto") {
+          return mode;
+        }
+        const conditions = parseUserQueryConditions(query);
+        const exact = key => conditions.some(({ field, operator, value }) =>
+          field === key && operator === "=" && /^[\w.:-]+$/.test(value));
+        // A single product needs no ID search. A plan of small SHE catalogues fits one XML job.
+        if (exact(PRODUCT_ID_FIELD)) {
+          return "metadata";
+        }
+        if (maximumFiles && maximumFiles <= ID_LOOKUP_LIMIT) {
+          return "preview";
+        }
+        return SHE_CATALOGUE.test(dataProduct) && exact("Header.PlanId") ? "metadata" : "table";
+      }
+
+      function buildDownloadableFileLookupUrl(dataProduct, rawQuery, project, field, linksOnly) {
         return buildEasRequestUrl(dataProduct, rawQuery, project, {
-          fields: `${PRODUCT_ID_FIELD}:${DATA_FILE_NAME_FIELD}`,
+          fields: linksOnly ? field : `${PRODUCT_ID_FIELD}:${field}`,
         });
       }
 
       function buildMetadataRequestUrl(dataProduct, rawQuery, project) {
         return buildEasRequestUrl(dataProduct, rawQuery, project);
+      }
+
+      function openDbViewExport() {
+        if (queryInProgress || downloadInProgress || interruptedQuery || !maximumFilesInput.reportValidity()) return;
+        try {
+          // Native browser navigation lets DbView manage its own login. Never send form credentials here.
+          const url = new URL("https://eas-dps-cus-ops.esac.esa.int/DbView");
+          const product = dataProductInput.value;
+          const rows = Math.min(parseMaximumFiles(maximumFilesInput.value) || DBVIEW_ROW_LIMIT, DBVIEW_ROW_LIMIT);
+          for (const { field, operator, value } of parseUserQueryConditions(queryInput.value)) {
+            const key = field.startsWith(`${product}.`) ? field : `${product}.${field}`;
+            url.searchParams.append(key, value);
+            url.searchParams.append(`${key}.op`, operator);
+          }
+          url.searchParams.set("project", projectInput.value);
+          url.searchParams.set("mainpref_numrows", String(rows));
+          url.searchParams.set("mainpref_fcontext_project_only", "yes");
+          url.searchParams.set("class_str", product);
+          url.searchParams.set("mode", "table_res");
+          url.searchParams.set("Exportselect", "FITS");
+          window.open(url.href, "_blank", "noopener,noreferrer");
+          updateError("");
+          updateStatus(`DbView export requested for up to ${rows} products. Save the text response, then load it here. Larger results may be incomplete.`);
+        } catch (error) {
+          updateError(error.message);
+        }
+      }
+
+      function readSavedList(text, files, seen) {
+        const lines = text.trim().split(/\r?\n/);
+        const start = lines.findIndex(line => line.trim() === "remote-name-all");
+        const shell = start !== -1;
+        const end = shell ? lines.findIndex((line, i) => i > start && line.trim() === "EOF") : lines.length;
+        if (end === -1) throw new Error("Incomplete shell export. Load the file from Save Script.");
+        let found = false;
+        for (let i = start + 1; i < end; i += 1) {
+          const line = lines[i].trim();
+          if (!line) continue;
+          const url = shell ? line.match(/^url = "([^"]+)"$/)?.[1] : line;
+          if (!url?.startsWith(`${DSS_ORIGIN}/`) || /[\s?#"\\]/.test(url) || url.endsWith("/")) {
+            throw new Error(`Invalid DSS link on line ${i + 1}. Choose a plain DSS list or a saved shell export.`);
+          }
+          const href = buildDssDownloadUrl(url);
+          const fileName = decodeURIComponent(new URL(href).pathname.split("/").pop());
+          if (!fileName || /[\/\\\x00-\x1f]/.test(fileName)) {
+            throw new Error(`Invalid DSS filename on line ${i + 1}.`);
+          }
+          found = true;
+          if (seen.has(href)) continue;
+          seen.add(href);
+          files.push({ fileName, url: href });
+        }
+        if (!found) throw new Error("No DSS file links found.");
+      }
+
+      async function importFileList() {
+        const inputs = Array.from(fileListInput.files);
+        if (!inputs.length || queryInProgress || downloadInProgress || interruptedQuery) return;
+        fileListInput.value = "";
+        if (!maximumFilesInput.reportValidity()) return;
+        queryInProgress = true;
+        submitBtn.disabled = true;
+        setQueryInputsDisabled(true);
+        updateError("");
+        try {
+          const allFiles = [];
+          const seen = new Set();
+          for (const input of inputs) {
+            readSavedList(await input.text(), allFiles, seen);
+          }
+          clearQueryResults();
+          commandDownloadMode = "data";
+          querySession = {
+            imported: true, allFiles, project: "—", dataProduct: "DSS", query: "", productCount: null,
+            jobCount: 0, deselected: new Set(), visibleCount: RESULT_PAGE_SIZE,
+          };
+          queryInProgress = false;
+          applyLocalLimit();
+          updateStatus(`Loaded ${allFiles.length} distinct DSS links locally. Showing ${querySession.files.length}. No EAS requests. DbView exports may omit products beyond 10,000.`);
+        } catch (error) {
+          updateError(error.message);
+        } finally {
+          queryInProgress = false;
+          submitBtn.disabled = false;
+          setQueryInputsDisabled(false);
+        }
+      }
+
+      function applyLocalLimit() {
+        const session = querySession;
+        if (!session?.allFiles) {
+          clearQueryResults();
+          return;
+        }
+        if (!maximumFilesInput.validity.valid) {
+          updateFileLimitHint();
+          return;
+        }
+        const limit = parseMaximumFiles(maximumFilesInput.value);
+        if (session.previewLimit && (!limit || limit > session.previewLimit)) {
+          // The browser may briefly clear a number while the user is editing it.
+          // Preserve the bounded result and make the larger search explicit.
+          submitBtn.textContent = "Run Query";
+          updateStatus(`Still showing the earlier preview. Run Query to find more than ${session.previewLimit} files.`);
+          updateFileLimitHint();
+          return;
+        }
+        if (!session.imported) submitBtn.textContent = "Refresh from EAS";
+        session.maxFiles = limit;
+        session.capped = limit > 0 && (session.allFiles.length > limit || Boolean(session.previewLimit));
+        session.files = limit && limit < session.allFiles.length ? session.allFiles.slice(0, limit) : session.allFiles;
+        session.visibleCount = RESULT_PAGE_SIZE;
+        renderDownloadResults(session);
+        updateStatus(`Showing ${session.files.length} of ${session.allFiles.length} DSS files from this tab. No new EAS request.`);
       }
 
       function parseMaximumFiles(value) {
@@ -1581,14 +1797,27 @@
       function updateFileLimitHint() {
         const limit = maximumFilesInput.valueAsNumber;
         const hint = document.getElementById("fileLimitHint");
+        let strategy;
+        try {
+          strategy = lookupStrategy(dataProductInput.value, queryInput.value, limit, lookupModeInput.value);
+        } catch {
+          // A half-typed condition is validated on submission.
+        }
+        const scope = limit ? `Show up to ${limit} files.` : "No file limit.";
         if (!maximumFilesInput.validity.valid) {
           hint.textContent = "Enter a positive whole number or leave the maximum blank.";
-        } else if (!maximumFilesInput.value) {
-          hint.textContent = `No file limit. EAS will list every matching file, which can take several minutes. Enter 1–${ID_LOOKUP_LIMIT} for a smaller XML preview.`;
-        } else if (limit <= ID_LOOKUP_LIMIT) {
+        } else if (querySession?.previewLimit && limit && limit <= querySession.previewLimit) {
+          hint.textContent = `Adjust this preview up to ${querySession.previewLimit} files without a new query.`;
+        } else if (querySession?.allFiles && !querySession.previewLimit) {
+          hint.textContent = "Change the maximum to adjust this list instantly. No new query is needed.";
+        } else if (strategy === "metadata") {
+          hint.textContent = `${scope} One REST job reads product XML. The page extracts file links locally and skips the nested filename query.`;
+        } else if (strategy === "preview") {
           hint.textContent = `Preview up to ${limit} files. The page finds matching IDs first, then reads filenames from XML for the selected products.`;
+        } else if (strategy === "links") {
+          hint.textContent = `${scope} One REST job returns only filenames. No product IDs or product count. The maximum is applied locally.`;
         } else {
-          hint.textContent = `EAS will prepare the full file listing. The page will show up to ${limit} files.`;
+          hint.textContent = `${scope} One REST job requests the full file listing. Choose Filenames only for a smaller response.`;
         }
       }
 
@@ -1681,11 +1910,12 @@
         return url.toString();
       }
 
-      function extractDownloadableFiles(csvText) {
-        let productIdIndex = 0;
-        let fileNameIndex = 1;
+      function extractDownloadableFiles(csvText, linksOnly = false) {
+        let productIdIndex = linksOnly ? -1 : 0;
+        let fileNameIndex = linksOnly ? 0 : 1;
         let firstRow = true;
         const seen = new Set();
+        const productIds = new Set();
         const files = [];
         for (const row of parseCsvRows(csvText)) {
           if (firstRow) {
@@ -1701,9 +1931,11 @@
               continue;
             }
           }
-          if (row.length <= fileNameIndex) {
+          if (row.length <= fileNameIndex || (linksOnly && row.length !== 1)) {
             throw new Error("EAS returned a file listing without a file name column.");
           }
+          const productId = row[productIdIndex]?.trim() || "";
+          if (productId) productIds.add(productId);
           const fileName = row[fileNameIndex].trim();
           if (!fileName) {
             continue;
@@ -1711,10 +1943,10 @@
           const url = buildDssDownloadUrl(fileName);
           if (!seen.has(url)) {
             seen.add(url);
-            files.push({ productId: row[productIdIndex]?.trim() || "", fileName, url });
+            files.push({ productId, fileName, url });
           }
         }
-        return files;
+        return { files, productCount: linksOnly ? null : productIds.size || files.length };
       }
 
       function describeProductElement(element, exportXml) {
@@ -1723,15 +1955,21 @@
         if (exportXml) {
           return { productId, xml: new XMLSerializer().serializeToString(element) };
         }
-        // VIS XML includes ancillary files such as the PSF and background before the main frame.
+        // Exclude VIS background and PSF files, and files listed in SHE processing parameters.
         const names = Array.from(element.getElementsByTagNameNS("*", "FileName"));
-        const primary = names.filter((node) =>
-          node.parentElement?.localName === "DataContainer" &&
-          node.parentElement.parentElement?.localName === "DataStorage" &&
-          node.parentElement.parentElement.parentElement?.localName === "Data"
-        );
+        const primary = names.filter(node => {
+          const container = node.parentElement;
+          if (container?.localName !== "DataContainer") return false;
+          const storage = container.parentElement;
+          if (storage?.localName === "Data") return true;
+          if (storage?.localName !== "DataStorage") return false;
+          const parent = storage.parentElement;
+          return parent?.localName === "Data" ||
+            (parent?.localName === "Measurements" && parent.parentElement?.localName === "Data");
+        });
         const files = [];
-        for (const node of primary.length ? primary : names) {
+        const candidates = primary.length || SHE_CATALOGUE.test(element.localName) ? primary : names;
+        for (const node of candidates) {
           const fileName = node.textContent.trim();
           if (fileName) {
             const method = node.parentElement.getAttribute("checksumMethod") || "MD5";
@@ -1745,20 +1983,74 @@
 
       function parseProductDocuments(text, exportXml = true) {
         const products = [];
-        String(text || "").split(/<\?xml[^>]*\?>/).forEach((segment) => {
-          const trimmed = segment.trim();
-          if (!trimmed) {
-            return;
-          }
-          const parsed = new DOMParser().parseFromString(`<document>${trimmed}</document>`, "application/xml");
-          if (parsed.getElementsByTagName("parsererror").length) {
-            throw new Error("Could not parse the XML returned by EAS.");
-          }
-          Array.from(parsed.documentElement.children).forEach((element) => {
-            products.push(describeProductElement(element, exportXml));
-          });
-        });
+        const body = String(text || "").replace(/<\?xml\s[^>]*\?>/g, "").trim();
+        if (!body) return products;
+        if (!body.startsWith("<")) throw new Error("Expected product XML from EAS.");
+        const parsed = new DOMParser().parseFromString(`<document>${body}</document>`, "application/xml");
+        if (parsed.getElementsByTagName("parsererror").length) {
+          throw new Error("Could not parse the XML returned by EAS.");
+        }
+        for (const element of parsed.documentElement.children) {
+          products.push(describeProductElement(element, exportXml));
+        }
         return products;
+      }
+
+      // A plan can contain thousands of concatenated XML products. Parse complete products
+      // in batches while downloading, keeping only IDs, links and checksums for large results.
+      async function readProductResponse(response, signal) {
+        if (!response.body?.getReader) return response.text();
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        const products = [];
+        let pending = "";
+        let endTag = "";
+        let bytes = 0;
+        let lastUpdate = performance.now();
+        let cached = [];
+        const parse = (batch) => {
+          for (const product of parseProductDocuments(batch, false)) products.push(product);
+        };
+        try {
+          while (true) {
+            throwIfAborted(signal);
+            const { value, done } = await reader.read();
+            if (done) break;
+            bytes += value.byteLength;
+            const text = decoder.decode(value, { stream: true });
+            pending += text;
+            // Reuse small complete replies for Download Matching XML in this tab.
+            if (bytes > 8 * 1024 * 1024) cached = null;
+            cached?.push(text);
+            if (!endTag && /^\s*</.test(pending)) {
+              validateEasResult(pending);
+              const root = pending.match(/<([A-Za-z_][\w.:-]*)[\s/>]/);
+              if (root) endTag = `</${root[1]}>`;
+            }
+            if (endTag && pending.length >= 256 * 1024) {
+              const end = pending.lastIndexOf(endTag);
+              if (end < 0) continue;
+              parse(pending.slice(0, end + endTag.length));
+              pending = pending.slice(end + endTag.length);
+              if (performance.now() - lastUpdate >= 200) {
+                updateStatus(`Reading product XML · ${products.length} products · ${(bytes / 1048576).toFixed(1)} MiB received`);
+                await delay(0, signal);
+                lastUpdate = performance.now();
+              }
+            }
+          }
+          const tail = decoder.decode();
+          pending += tail;
+          // Submission and poll replies may instead contain a JSON status or a login page.
+          if (!endTag) return pending;
+          parse(pending);
+          return { products, xmlText: cached && products.length <= BROWSER_XML_PRODUCT_LIMIT ? cached.join("") + tail : null };
+        } catch (error) {
+          await reader.cancel().catch(() => {});
+          throw error;
+        } finally {
+          reader.releaseLock();
+        }
       }
 
       function filesFromProducts(products) {
@@ -1775,29 +2067,24 @@
         }, []);
       }
 
-      function countDistinctProducts(files) {
-        const ids = new Set();
-        for (const file of files) {
-          if (file.productId) {
-            ids.add(file.productId);
-          }
-        }
-        return ids.size || files.length;
-      }
-
       async function queryFiles(dataProduct, query, project, maximumFiles, auth, signal, progress) {
-        const run = (url, label) => {
+        const run = async (url, label) => {
           throwIfAborted(signal);
           if (progress.job?.requestUrl !== url) {
-            progress.job = { requestUrl: url };
+            progress.previousPolls = (progress.previousPolls || 0) + (progress.job?.polls || 0);
+            progress.job = { requestUrl: url, readProducts: !new URL(url).searchParams.has("fields") };
             progress.jobCount += 1;
           }
-          return runAsyncEasRequest(url, auth, label, signal, progress.job);
+          const result = await runAsyncEasRequest(url, auth, label, signal, progress.job);
+          progress.polls = progress.previousPolls + progress.job.polls;
+          return result;
         };
 
+        const strategy = lookupStrategy(dataProduct, query, maximumFiles, lookupModeInput.value);
         let productCount;
         let files;
-        if (maximumFiles && maximumFiles <= ID_LOOKUP_LIMIT) {
+        let xmlText = null;
+        if (strategy === "preview") {
           if (!progress.preview) {
             const idText = await run(
               buildEasRequestUrl(dataProduct, query, project, { fields: PRODUCT_ID_FIELD }),
@@ -1808,7 +2095,7 @@
           const { selected, count } = progress.preview;
           productCount = count;
           if (!productCount) {
-            return { files: [], productCount, jobCount: progress.jobCount, capped: false };
+            return { files: [], allFiles: [], productCount, jobCount: progress.jobCount, capped: false, strategy };
           }
 
           // The nested FileName projection can take minutes even for ten IDs. Like Harvester,
@@ -1818,17 +2105,24 @@
             throw new Error("The selected IDs exceed the REST URL size. Reduce Maximum Number of Files.");
           }
           const xml = await run(metadataUrl, `Reading XML for ${selected.length} of ${productCount} matching products`);
-          const products = parseProductDocuments(xml, false);
+          const products = xml.products || parseProductDocuments(xml, false);
           if (!products.length || products.some(product => !selected.includes(product.productId))) {
             throw new Error("The returned XML did not match the requested product IDs.");
           }
+          if (new Set(products.map(product => product.productId)).size === productCount) xmlText = xml.xmlText;
           files = filesFromProducts(products);
         } else {
           let text;
-          if (!progress.xmlFallback) {
+          const linksOnly = strategy === "links";
+          if (strategy !== "metadata" && !progress.xmlFallback) {
+            if (!progress.field) {
+              const catalogue = await loadFieldCatalogue(dataProduct);
+              progress.field = primaryFileField(dataProduct, catalogue?.fields);
+            }
             try {
               const scope = maximumFiles ? `show up to ${maximumFiles} files` : "no file limit";
-              text = await run(buildDownloadableFileLookupUrl(dataProduct, query, project), `Full file listing (${scope})`);
+              const url = buildDownloadableFileLookupUrl(dataProduct, query, project, progress.field, linksOnly);
+              text = await run(url, `${linksOnly ? "Filenames only" : "Full file listing"} (${scope})`);
             } catch (error) {
               // A timeout, transport failure or invalid job status must never launch another job.
               if (!(error instanceof EasJobError || error.status === 400) ||
@@ -1838,19 +2132,31 @@
               progress.xmlFallback = true;
             }
           }
-          if (progress.xmlFallback) {
-            text = await run(buildMetadataRequestUrl(dataProduct, query, project), "Reading product metadata");
+          if (strategy === "metadata" || progress.xmlFallback) {
+            text = await run(buildMetadataRequestUrl(dataProduct, query, project), "Reading product XML");
           }
-          files = /^\s*</.test(text)
-            ? filesFromProducts(parseProductDocuments(text, false))
-            : extractDownloadableFiles(text);
+          if (text.products || /^\s*</.test(text)) {
+            const products = text.products || parseProductDocuments(text, false);
+            xmlText = text.xmlText;
+            productCount = products.length;
+            files = filesFromProducts(products);
+          } else {
+            if ((strategy === "metadata" || progress.xmlFallback) && text.trim()) {
+              throw new Error("Expected product XML from EAS. Try the Product IDs and filenames lookup.");
+            }
+            ({ files, productCount } = extractDownloadableFiles(text, linksOnly));
+          }
         }
-        const capped = maximumFiles > 0 && (files.length > maximumFiles || productCount > maximumFiles);
+        const capped = maximumFiles > 0 && (files.length > maximumFiles || (strategy === "preview" && productCount > maximumFiles));
         return {
           files: maximumFiles ? files.slice(0, maximumFiles) : files,
-          productCount: productCount ?? countDistinctProducts(files),
+          allFiles: files,
+          previewLimit: strategy === "preview" && productCount > maximumFiles ? maximumFiles : 0,
+          xmlText,
+          productCount,
           jobCount: progress.jobCount,
           capped,
+          strategy: progress.xmlFallback ? "metadata" : strategy,
         };
       }
 
@@ -1860,6 +2166,8 @@
         resumeQueryBtn.type = progress ? "submit" : "button";
         resumeQueryBtn.hidden = !progress;
         submitBtn.textContent = progress ? "Start New Query" : "Run Query";
+        dbViewExportBtn.disabled = Boolean(progress);
+        fileListInput.disabled = Boolean(progress);
       }
 
       function pausedQueryStatus() {
@@ -1872,6 +2180,7 @@
           return;
         }
         querySession = null;
+        updateFileLimitHint();
         if (interruptedQuery) {
           updateError("");
           updateStatus("Waiting for input.");
@@ -1924,7 +2233,7 @@
           const selected = commandDownloadMode === mode;
           button.classList.toggle("is-active", selected);
           button.setAttribute("aria-pressed", String(selected));
-          button.disabled = disabled;
+          button.disabled = disabled || (querySession?.imported && mode !== "data");
         });
         const downloadDescription = commandDownloadMode === "data"
           ? "selected DSS data files"
@@ -1945,7 +2254,7 @@
       }
 
       function buildScriptJob(selectedFiles) {
-        const job = {
+        const job = querySession.imported ? { download: "data" } : {
           data_product: querySession.dataProduct,
           query: querySession.query,
           project: querySession.project,
@@ -2074,7 +2383,7 @@
         updateCommandFormatControls();
       }
 
-      function saveQueryScript() {
+      async function saveQueryScript() {
         if (!maximumFilesInput.reportValidity()) {
           return;
         }
@@ -2088,8 +2397,12 @@
             project: projectInput.value,
             download: "data",
             max_files: parseMaximumFiles(maximumFilesInput.value),
+            lookup: lookupModeInput.value,
           };
           parseUserQueryConditions(job.query);
+          // The user can click Save while the query builder is still loading.
+          const catalogue = await loadFieldCatalogue(job.data_product);
+          job.file_field = primaryFileField(job.data_product, catalogue?.fields);
           const script = buildPythonDownloadScript(job);
           downloadBlob(new Blob([script], { type: "text/plain" }), "eas_query.py");
           updateError("");
@@ -2222,25 +2535,30 @@
 
       function renderDownloadResults(session, queryComplete = true) {
         const resultCount = session.files.length;
-        queryReturnedRows.textContent = String(session.productCount);
+        queryReturnedRows.textContent = session.productCount === null ? "—" : String(session.productCount);
         queryDownloadableFiles.textContent = String(resultCount);
         queryProject.textContent = session.project;
         queryJobCount.textContent = String(session.jobCount);
 
         const capNote = session.capped ? ` Showing up to ${session.maxFiles} files.` : "";
-        if (session.stopped) {
+        if (session.imported) {
+          downloadSummary.textContent = `Loaded ${session.allFiles.length} distinct DSS links locally.${capNote} Imported lists have no product metadata.`;
+        } else if (session.productCount === null) {
+          downloadSummary.textContent = `Filenames only. ${session.allFiles.length} distinct DSS links returned.${capNote}`;
+        } else if (session.stopped) {
           downloadSummary.textContent = "Query stopped. Partial results and generated script kept.";
         } else if (!queryComplete) {
           downloadSummary.textContent = "Waiting for EAS to finish the query job...";
         } else {
           downloadSummary.textContent =
             `${session.productCount} matching product${session.productCount === 1 ? "" : "s"}.${capNote} ` +
-            `${resultCount} downloadable file${resultCount === 1 ? "" : "s"} selected.`;
+            `${resultCount} downloadable file${resultCount === 1 ? "" : "s"} shown.`;
         }
 
         renderResultRows(session);
         downloadPanel.hidden = false;
         updateDownloadSelection();
+        updateFileLimitHint();
       }
 
       function buildCanonicalRestFallbackUrl(url) {
@@ -2364,12 +2682,14 @@
         if (responseType === "blob") {
           return response.blob();
         }
-
+        if (responseType === "products") {
+          return readProductResponse(response, signal);
+        }
         return response.text();
       }
 
-      async function fetchText(url, authHeaderValue, signal) {
-        return fetchViaProxy(url, authHeaderValue, "text", signal);
+      async function fetchText(url, authHeaderValue, signal, readProducts = false) {
+        return fetchViaProxy(url, authHeaderValue, readProducts ? "products" : "text", signal);
       }
 
       function isTransientReadError(error) {
@@ -2380,11 +2700,11 @@
         );
       }
 
-      async function fetchTextWithTransientRetry(url, authHeaderValue, signal, label) {
+      async function fetchTextWithTransientRetry(url, authHeaderValue, signal, label, readProducts = false) {
         let retries = 0;
         while (true) {
           try {
-            return await fetchText(url, authHeaderValue, signal);
+            return await fetchText(url, authHeaderValue, signal, readProducts);
           } catch (error) {
             const disconnected = error instanceof TypeError && navigator.onLine === false;
             if (disconnected || !isTransientReadError(error) || retries >= MAX_TRANSIENT_READ_RETRIES) {
@@ -2415,6 +2735,7 @@
       class EasJobError extends Error {}
 
       function validateEasResult(text) {
+        if (text.products) return text;
         if (/^\s*(?:<!doctype\s+html|<html[\s>])/i.test(text)) {
           throw new Error("EAS returned an HTML page instead of data. Check your login and project permissions.");
         }
@@ -2442,12 +2763,12 @@
           job.polls += 1;
           updateStatus(`${statusPrefix}: checking poll ${job.polls} · ${elapsed()}s elapsed`);
           return fetchTextWithTransientRetry(
-            jobUrl, authHeaderValue, controller.signal, `${statusPrefix}: poll ${job.polls}`
+            jobUrl, authHeaderValue, controller.signal, `${statusPrefix}: poll ${job.polls}`, job.readProducts
           );
         };
         const readResult = async () => {
           const result = await fetchTextWithTransientRetry(
-            job.resultUrl, authHeaderValue, controller.signal, `${statusPrefix} result`
+            job.resultUrl, authHeaderValue, controller.signal, `${statusPrefix} result`, job.readProducts
           );
           return validateEasResult(result);
         };
@@ -2463,11 +2784,11 @@
           // A lost response can still leave a job running. Never retry the submission.
           let text = jobUrl
             ? await poll()
-            : await fetchText(requestUrl, authHeaderValue, controller.signal);
+            : await fetchText(requestUrl, authHeaderValue, controller.signal, job.readProducts);
           while (true) {
             throwIfAborted(controller.signal);
             // EAS can return the data directly at submission or during polling.
-            if (!/^\s*[\[{]/.test(text)) {
+            if (text.products || !/^\s*[\[{]/.test(text)) {
               return validateEasResult(text);
             }
 
@@ -2625,6 +2946,10 @@
           return;
         }
 
+        if (!usernameInput.value.trim() || !passwordInput.value) {
+          updateError("Enter your EAS username and password to download the selected DSS files.");
+          return;
+        }
         updateError("");
         downloadInProgress = true;
         setDownloadControlsDisabled(true);
@@ -2696,15 +3021,18 @@
         submitBtn.disabled = true;
 
         try {
-          updateStatus("Requesting matching XML from EAS (one REST job)...");
-          const xmlText = await runAsyncEasRequest(
-            buildMetadataRequestUrl(querySession.dataProduct, querySession.query, querySession.project),
-            encodeAuth(usernameInput.value.trim(), passwordInput.value),
-            "XML job"
-          );
+          let xmlText = querySession.xmlText;
+          if (!xmlText) {
+            updateStatus("Requesting matching XML from EAS (one REST job)...");
+            xmlText = await runAsyncEasRequest(
+              buildMetadataRequestUrl(querySession.dataProduct, querySession.query, querySession.project),
+              encodeAuth(usernameInput.value.trim(), passwordInput.value),
+              "XML job"
+            );
+            querySession.jobCount += 1;
+            queryJobCount.textContent = String(querySession.jobCount);
+          }
           const products = parseProductDocuments(xmlText);
-          querySession.jobCount += 1;
-          queryJobCount.textContent = String(querySession.jobCount);
           const zip = createZipBuilder();
           const usedNames = new Set();
           products.forEach((product, index) => {
@@ -2925,13 +3253,22 @@
       projectInput.addEventListener("change", () => {
         clearQueryResults();
       });
-      maximumFilesInput.addEventListener("input", () => {
-        updateFileLimitHint();
-        clearQueryResults();
-      });
-      usernameInput.addEventListener("input", clearQueryResults);
-      passwordInput.addEventListener("input", clearQueryResults);
+      maximumFilesInput.addEventListener("input", applyLocalLimit);
+      for (const input of [maximumFilesInput, usernameInput, passwordInput]) {
+        input.addEventListener("keydown", (event) => {
+          // Editing a local selection or signing in for imported links must not submit another search.
+          if (event.key === "Enter" && querySession?.allFiles) event.preventDefault();
+        });
+      }
+      for (const input of [usernameInput, passwordInput]) {
+        input.addEventListener("input", () => {
+          if (!querySession?.imported) clearQueryResults();
+        });
+      }
       queryInput.addEventListener("input", clearQueryResults);
+      lookupModeInput.addEventListener("change", clearQueryResults);
+      dbViewExportBtn.addEventListener("click", openDbViewExport);
+      fileListInput.addEventListener("change", importFileList);
 
       togglePasswordBtn.addEventListener("click", () => {
         const show = passwordInput.type === "password";
@@ -2949,6 +3286,7 @@
           }
         };
         select(projectInput);
+        select(lookupModeInput);
         sortSelectOptions(dataProductTypeInput);
         select(dataProductTypeInput);
         populateDataProductMenu();
@@ -3086,29 +3424,31 @@
           stopQueryBtn.disabled = false;
 
           const auth = encodeAuth(username, password);
-          const { files, productCount, jobCount, capped } = await queryFiles(
+          const result = await queryFiles(
             dataProduct, query, project, maximumFiles, auth, queryAbortController.signal, progress
           );
           throwIfAborted(queryAbortController.signal);
+          const { files, productCount, jobCount, strategy } = result;
           querySession = {
+            ...result,
             project,
             dataProduct,
             query,
             maxFiles: maximumFiles,
-            capped,
-            files,
-            productCount,
             deselected: new Set(),
             visibleCount: RESULT_PAGE_SIZE,
-            jobCount,
           };
           queryInProgress = false;
           renderDownloadResults(querySession);
+          if (querySession.allFiles) submitBtn.textContent = "Refresh from EAS";
           const elapsedSeconds = Math.max(1, Math.round((Date.now() - progress.startedAt) / 1000));
           const duration = `${elapsedSeconds}s${resuming ? " (including pauses)" : ""}`;
+          const label = { preview: "XML preview", metadata: "Product XML", links: "Filenames only", table: "Full file listing" }[strategy];
+          const count = productCount === null ? "" : `${productCount} matching product${productCount === 1 ? "" : "s"}. `;
           updateStatus(
-            `${progress.preview ? "XML preview" : "Full file listing"} complete in ${duration} using ${jobCount} EAS job${jobCount === 1 ? "" : "s"}. ` +
-              `${productCount} matching product${productCount === 1 ? "" : "s"}. Showing ${files.length} DSS file${files.length === 1 ? "" : "s"}.`
+            `${label} complete in ${duration} using ${jobCount} EAS job${jobCount === 1 ? "" : "s"}. ` +
+            `${count}Showing ${files.length} DSS file${files.length === 1 ? "" : "s"}. ` +
+            `${progress.polls} poll${progress.polls === 1 ? "" : "s"}.`
           );
         } catch (error) {
           // Keep progress in this tab only. Never include credentials in the job state.

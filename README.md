@@ -19,16 +19,34 @@ The collapsible query builder supports `=`, `!=`, `>`, `>=`, `<`, `<=`, and `lik
 `fields/` catalogue and falls back to common Header fields for products without a schema in Data Model 10.0.2. EAS can
 filter only on fields it indexes. Products without a DR1 documentation card link to the DR1 documentation index.
 
-**Maximum Number of Files** controls how the page and the data CLI look up files.
+### Choosing a lookup
 
-- **1–25** requests only `Header.ProductId.LimitedString` for matching products. A second REST job fetches XML for the
+**Run Query** uses the authenticated REST API. **REST file lookup** defaults to **Automatic**. The Python
+downloader uses the same rules for data downloads and `--list_only`.
+
+- An exact `Header.ProductId.LimitedString` requests product XML directly in **one job**, even with a small maximum.
+- For **1–25** files, the page requests only `Header.ProductId.LimitedString` for matching products. A second REST job fetches XML for the
   first N distinct IDs using equality or `includes(...)`. Like Harvester, the downloader reads filenames locally
   from XML. This skips the slow nested `FileName` field query. For VIS frames it uses `Data.DataStorage.DataContainer.FileName`
   so PSF, background and other auxiliary references do not fill the preview. An empty ID result skips the XML job.
   The ID search still covers the full query, so broad filters can take time. Products with missing or shared files
   can yield fewer than N unique links.
-- **Blank or larger than 25** uses a single bulk file listing. A larger maximum trims the returned list locally. This
-  avoids splitting thousands of IDs across many URLs. Blank returns all files without the DbView 10,000-row cap.
+- For a **SHE catalogue with an exact `Header.PlanId`** and a blank maximum or one above 25, one job requests
+  the filtered product XML. The browser and CLI read the measurement filenames and MD5 values in batches as
+  XML arrives, skipping the nested filename query. This applies to MetaCal, LensMc and Generic raw and final
+  catalogues and the Observation catalogue. The primary field is `Data.Measurements.DataStorage.DataContainer.FileName`.
+- Other **blank or larger** searches request product IDs and filenames as CSV in one job. This keeps large VIS
+  releases on a compact response. A blank maximum has no DbView 10,000-row cap.
+
+To override Automatic, choose **Filenames only** (`--lookup links`) for a single-column CSV, or **Product IDs
+and filenames** (`--lookup table`) for both columns. Both options make one listing request and apply the maximum
+locally. Filenames only omits product counts and the browser XML ZIP option. A smaller response can still take
+time to generate on EAS. Use the two-column option if a plan's XML is too large.
+
+Adjust **Maximum Number of Files** after a search to trim or restore the list in the current tab without contacting
+EAS. A partial preview can only restore up to its original limit. **Refresh from EAS** starts another search.
+Polling checks whether EAS has finished. While EAS reports `RUNNING`, more frequent polls add requests without
+accelerating that job. Checks start two seconds apart and back off to 15 seconds.
 
 The page shows 500 files at a time. While EAS works, the status identifies the current step and elapsed time for that job.
 **Stop Query** stops browser polling. EAS may continue processing a submitted job. A temporary network or HTTP error
@@ -43,8 +61,20 @@ tab or editing the inputs clears the reference. A failed submission is never rep
 If EAS explicitly rejects the bulk listing fields, the XML fallback uses the same product filter.
 
 The page displays direct DSS links. Browser ZIP downloads support up to 25 selected data files or 2,000 matching XML
-products because ZIP creation uses browser memory. For larger downloads, use the generated Python script. XML requests
-use one REST job for all matching products.
+products because ZIP creation uses browser memory. For larger downloads, use the generated Python script. The browser
+can reuse a complete XML result of up to 8 MiB from the same tab. Otherwise XML uses one REST job for all matches.
+
+### DbView export or saved file list
+
+For smaller searches, expand **DbView export or saved file list** and choose **Open DbView FITS export**. This
+opens the current filters directly on DbView in a separate tab. Sign in there if prompted. The downloader sends
+no form credentials to DbView. Save the response as text, then choose it under **Load file lists**. DbView
+limits exports to 10,000 products, can include auxiliary files and may truncate results. For a complete large
+release, use REST. A maximum on the export limits products, while the local list limit counts files.
+
+You can also load a previous `eas_download.sh` here. The browser merges one or more lists in order, removes duplicate
+DSS links and keeps the selection in the tab. It never executes the shell file. No login or EAS request is needed
+to inspect, trim or save the list. Imported links support data downloads only.
 
 ## Generated download commands
 
@@ -70,6 +100,9 @@ omits lines from large lists.
 ```bash
 # Count saved data links offline without signing in.
 python3 download_eas_script.py --from_shell eas_download.sh --list_only | wc -l
+
+# Read plain DSS links from a DbView FITS export without submitting a query.
+python3 download_eas_script.py --from_list dbview.txt --list_only | wc -l
 
 # Download the first file directly from DSS using the interactive password prompt.
 python3 download_eas_script.py --from_shell eas_download.sh --max_files 1 --username USER
@@ -113,6 +146,8 @@ CLI options:
 - `--download`: `xml`, `data`, or `both`; default `xml`.
 - `--xml_output_dir`, `--data_output_dir`: output directories; defaults `eas-xml` and `eas-data`.
 - `--max_files`: maximum number of data files; default no limit.
+- `--lookup` selects `auto` (default), `links` or `table` for a data search.
+- `--from_list PATH` reads a plain text export containing one HTTPS DSS link per line.
 - `--from_shell PATH`: read a saved Shell export with the standalone downloader. This mode downloads only data.
 - `--list_only`: print only data URLs to standard output, with progress on standard error. Saved shell lists and
   embedded Python data lists need no credentials or network access. No XML or data files are saved.

@@ -139,18 +139,21 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn("function buildEasRequestUrl(dataProduct, rawQuery, project, options = {})", INDEX_HTML)
         self.assertIn('targetUrl.searchParams.set("class_name", dataProduct);', INDEX_HTML)
         self.assertIn('targetUrl.searchParams.set("make_asy", "True");', INDEX_HTML)
-        self.assertIn("function buildDownloadableFileLookupUrl(dataProduct, rawQuery, project)", INDEX_HTML)
-        self.assertIn('fields: `${PRODUCT_ID_FIELD}:${DATA_FILE_NAME_FIELD}`', INDEX_HTML)
+        self.assertIn("function buildDownloadableFileLookupUrl(dataProduct, rawQuery, project, field, linksOnly)", INDEX_HTML)
+        self.assertIn('fields: linksOnly ? field : `${PRODUCT_ID_FIELD}:${field}`', INDEX_HTML)
         self.assertIn("function buildMetadataRequestUrl(dataProduct, rawQuery, project)", INDEX_HTML)
-        self.assertNotIn("buildDbViewRequestUrl", INDEX_HTML)
-        self.assertNotIn("mainpref_numrows", INDEX_HTML)
+        query_flow = INDEX_HTML.split("async function queryFiles(", 1)[1].split("function setInterruptedQuery(", 1)[0]
+        self.assertNotIn("DbView", query_flow)
+        self.assertNotIn("mainpref_numrows", query_flow)
+        self.assertIn('dbViewExportBtn.addEventListener("click", openDbViewExport)', INDEX_HTML)
 
     def test_small_queries_use_scoped_xml_without_the_nested_filename_projection(self):
         query_flow = INDEX_HTML.split("async function queryFiles(", 1)[1].split("function clearQueryResults()", 1)[0]
-        self.assertIn("maximumFiles && maximumFiles <= ID_LOOKUP_LIMIT", query_flow)
+        self.assertIn("maximumFiles && maximumFiles <= ID_LOOKUP_LIMIT", INDEX_HTML)
+        self.assertIn('if (strategy === "preview")', query_flow)
         self.assertIn("buildEasRequestUrl(dataProduct, query, project, { fields: PRODUCT_ID_FIELD })", query_flow)
         self.assertIn("buildMetadataRequestUrl(dataProduct, productIdQuery(selected), project)", query_flow)
-        self.assertIn("buildDownloadableFileLookupUrl(dataProduct, query, project)", query_flow)
+        self.assertIn("buildDownloadableFileLookupUrl(dataProduct, query, project, progress.field, linksOnly)", query_flow)
         self.assertIn("parseProductDocuments(xml, false)", query_flow)
         self.assertNotIn("fetchObjectXmlChunk", INDEX_HTML)
 
@@ -167,7 +170,7 @@ class QueryAndDownloadUiTest(unittest.TestCase):
 
     def test_transient_proxy_errors_retry_same_get_without_metadata_fallback(self):
         self.assertIn("const MAX_TRANSIENT_READ_RETRIES = 3;", INDEX_HTML)
-        self.assertIn("async function fetchTextWithTransientRetry(url, authHeaderValue, signal, label)", INDEX_HTML)
+        self.assertIn("async function fetchTextWithTransientRetry(url, authHeaderValue, signal, label,", INDEX_HTML)
         self.assertIn("error instanceof EasJobError || error.status === 400", INDEX_HTML)
         self.assertIn("return fetchTextWithTransientRetry(", INDEX_HTML)
         self.assertIn("text = await poll();", INDEX_HTML)
@@ -183,7 +186,7 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         for element_id in ("queryReturnedRows", "queryDownloadableFiles", "queryProject", "queryJobCount"):
             self.assertIn(f'id="{element_id}"', INDEX_HTML)
         self.assertIn("function renderDownloadResults(session, queryComplete = true)", INDEX_HTML)
-        self.assertIn("queryReturnedRows.textContent = String(session.productCount);", INDEX_HTML)
+        self.assertIn('queryReturnedRows.textContent = session.productCount === null ? "—" : String(session.productCount);', INDEX_HTML)
         self.assertIn("queryDownloadableFiles.textContent = String(resultCount);", INDEX_HTML)
         self.assertIn("queryProject.textContent = session.project;", INDEX_HTML)
         self.assertIn("queryJobCount.textContent = String(session.jobCount);", INDEX_HTML)

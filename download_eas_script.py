@@ -36,6 +36,8 @@ DSS_HOST = "euclidsoc.esac.esa.int"
 BASE_DSS_URL = "https://" + DSS_HOST + "/"
 PRODUCT_ID_FIELD = "Header.ProductId.LimitedString"
 DATA_FILE_NAME_FIELD = "Data.DataStorage.DataContainer.FileName"
+SHE_FILE_NAME_FIELD = "Data.Measurements.DataStorage.DataContainer.FileName"
+SHE_CATALOGUE = re.compile(r"DpdShe(?:(?:MetaCal|LensMc|Generic)(?:Final|Raw)|Observation)Catalog")
 # 25 LimitedString identifiers (up to 296 characters each) normally fit in an 8 KiB request.
 ID_LOOKUP_LIMIT = 25
 # EAS rejects an empty search statement, so "match everything" needs a filter.
@@ -49,7 +51,7 @@ MAX_ATTEMPTS = 3
 RETRY_DELAY = 2.0
 # The web page swaps this line for a JSON-encoded job so the script can run without arguments.
 EMBEDDED_JOB = None
-EMBEDDED_JOB_KEYS = ("data_product", "query", "project", "download", "max_files")
+EMBEDDED_JOB_KEYS = ("data_product", "query", "project", "download", "max_files", "lookup")
 # Range operators use the suffix form harvester sends (Data.TileIndex.ge=...); != stays literal.
 OPERATOR_SUFFIXES = {"=": "", "!=": "!", ">=": ".ge", ">": ".gt", "<=": ".le", "<": ".lt"}
 
@@ -110,11 +112,47 @@ def build_rest_url(product_type, query, project, fields=None, base_url=None):
     return (base_url or EAS_REST_URL) + "?" + "&".join("%s=%s" % (_quote(key), _quote(value)) for key, value in pairs)
 
 
-def build_listing_url(product_type, query, project, base_url=None):
-    """Lightweight job returning only product IDs and data file names as CSV."""
-    return build_rest_url(
-        product_type, query, project, fields="%s:%s" % (PRODUCT_ID_FIELD, DATA_FILE_NAME_FIELD), base_url=base_url
-    )
+def primary_file_field(product_type):
+    """Use the same filename path as the browser, including in a standalone generated script."""
+    if SHE_CATALOGUE.fullmatch(product_type):
+        return SHE_FILE_NAME_FIELD
+    if EMBEDDED_JOB and EMBEDDED_JOB.get("data_product") == product_type and EMBEDDED_JOB.get("file_field"):
+        return EMBEDDED_JOB["file_field"]
+    if "__file__" in globals() and re.fullmatch(r"Dpd[A-Za-z0-9_]+", product_type):
+        path = os.path.join(os.path.dirname(__file__), "fields", product_type + ".json")
+        try:
+            with open(path, encoding="utf-8") as schema:
+                paths = [key for key, _, _ in json.load(schema)["fields"]
+                         if key.startswith("Data.") and key.endswith(".FileName")]
+        except (OSError, KeyError, ValueError, TypeError):
+            paths = []
+        for key in (DATA_FILE_NAME_FIELD, "Data.DataContainer.FileName"):
+            if key in paths:
+                return key
+        if len(paths) == 1:
+            return paths[0]
+    return DATA_FILE_NAME_FIELD
+
+
+def lookup_strategy(product_type, query, maximum, mode="auto"):
+    """Prefer one filtered XML job for a single product or a plan of compact SHE catalogues."""
+    if mode != "auto":
+        return mode
+    exact = {key for key, value in parse_query(query) if re.fullmatch(r"[A-Za-z0-9_.:-]+", value)}
+    if PRODUCT_ID_FIELD in exact:
+        return "metadata"
+    if 0 < maximum <= ID_LOOKUP_LIMIT:
+        return "preview"
+    if SHE_CATALOGUE.fullmatch(product_type) and "Header.PlanId" in exact:
+        return "metadata"
+    return "table"
+
+
+def build_listing_url(product_type, query, project, base_url=None, links_only=False):
+    """Request a single filename column or a table of product IDs and filenames."""
+    field = primary_file_field(product_type)
+    fields = field if links_only else "%s:%s" % (PRODUCT_ID_FIELD, field)
+    return build_rest_url(product_type, query, project, fields=fields, base_url=base_url)
 
 
 def build_metadata_url(product_type, query, project, base_url=None):
@@ -211,12 +249,14 @@ class EasSession(object):
             self.close()
             raise EasTransientError("Temporary network error requesting %s: %s" % (host, error)) from error
 
-    def read_text(self, url, retry_transient=True):
-        """Retry safe reads, including truncated bodies, with a single attempt budget."""
+    def read_text(self, url, retry_transient=True, read_products=False):
+        """Read job text, optionally reducing XML to file descriptions while it arrives."""
         attempts = MAX_ATTEMPTS if retry_transient else 1
         for attempt in range(1, attempts + 1):
             try:
                 response = self.open(url)
+                if read_products and response.status == 200:
+                    return read_product_reply(response)
                 body = response.read().decode("utf-8-sig", "replace")
             except (EasTransientError, http.client.HTTPException, OSError) as error:
                 if not isinstance(error, EasTransientError):
@@ -225,6 +265,9 @@ class EasSession(object):
                     raise EasTransientError("EAS request failed after %d attempt(s): %s" % (attempts, error)) from error
                 self._sleep(RETRY_DELAY * attempt)
                 continue
+            except EasError:
+                self.close()
+                raise
             if response.status != 200:
                 error_type = EasJobError if response.status == 400 else EasError
                 raise error_type("HTTP %d from %s: %s" % (response.status, url.split("?", 1)[0], body[:300].strip()))
@@ -257,7 +300,8 @@ def validate_result(text):
     return text
 
 
-def run_rest_job(session, url, poll_interval=2.0, max_interval=15.0, timeout=3600, log=print, sleep=None):
+def run_rest_job(session, url, poll_interval=2.0, max_interval=15.0, timeout=3600, log=print, sleep=None,
+                 read_products=False):
     """Submit an async job, poll with backoff, and return the finished result text."""
     sleep = sleep or (lambda seconds: time.sleep(seconds))
     if not math.isfinite(poll_interval) or poll_interval <= 0 or timeout <= 0:
@@ -265,7 +309,9 @@ def run_rest_job(session, url, poll_interval=2.0, max_interval=15.0, timeout=360
     started = time.monotonic()
     # Starting an async query is not safe to retry: a lost response may still
     # leave a server-side job running. Poll/result GETs can be retried safely.
-    text = session.read_text(url, retry_transient=False)
+    text = session.read_text(url, retry_transient=False, read_products=read_products)
+    if isinstance(text, list):
+        return text
     job = parse_job(text)
     if job is None:
         return validate_result(text)
@@ -280,7 +326,8 @@ def run_rest_job(session, url, poll_interval=2.0, max_interval=15.0, timeout=360
             if not job.get("url"):
                 raise EasError("EAS returned no result URL.")
             result_url = urllib.parse.urljoin(poll_url or url, job["url"])
-            return validate_result(session.read_text(result_url))
+            result = session.read_text(result_url, read_products=read_products)
+            return result if isinstance(result, list) else validate_result(result)
         if status == "ERROR":
             detail = {key: value for key, value in job.items() if key not in ("status", "url")}
             if not poll_url or "no such job_id" not in str(detail).lower() or missing_job_retries >= 3:
@@ -301,7 +348,9 @@ def run_rest_job(session, url, poll_interval=2.0, max_interval=15.0, timeout=360
         sleep(interval)
         interval = min(interval * 1.5, max_interval)
         polls += 1
-        text = session.read_text(poll_url)
+        text = session.read_text(poll_url, read_products=read_products)
+        if isinstance(text, list):
+            return text
         job = parse_job(text)
         if job is None:
             return validate_result(text)
@@ -337,9 +386,9 @@ def product_id_query(ids):
     return "%s=%s" % (PRODUCT_ID_FIELD, value)
 
 
-def parse_file_listing(csv_text):
-    """Parse the ProductId,FileName CSV from a fields= job into unique file entries."""
-    name_index, id_index = 1, 0
+def parse_file_listing(csv_text, links_only=False, product_ids=None):
+    """Parse a filename column or ProductId,FileName CSV into unique file entries."""
+    name_index, id_index = (0, None) if links_only else (1, 0)
     first_row = True
     files, seen = [], set()
     for row in csv.reader(io.StringIO(csv_text, newline=""), strict=True):
@@ -354,18 +403,66 @@ def parse_file_listing(csv_text):
                     raise EasError("EAS returned a file listing without a file name column.")
                 name_index, id_index = header.index("filename"), id_column
                 continue
-        if len(row) <= name_index:
+        if len(row) <= name_index or (links_only and len(row) != 1):
             raise EasError("EAS returned a file listing without a file name column.")
+        product_id = row[id_index].strip() if id_index is not None and id_index < len(row) else ""
+        if product_id and product_ids is not None:
+            product_ids.add(product_id)
         name = row[name_index].strip()
         if name and name not in seen:
             seen.add(name)
-            product_id = row[id_index].strip() if id_index is not None and id_index < len(row) else ""
             files.append({"product_id": product_id, "name": name})
     return files
 
 
 def _local(tag):
     return tag.rsplit("}", 1)[-1]
+
+
+def read_product_reply(response):
+    """Pass through job status replies. Parse concatenated product XML in bounded chunks.
+
+    A single declaration can cover thousands of sibling elements. Other EAS replies
+    repeat it before each product, sometimes across a network chunk boundary.
+    """
+    chunk = response.read(CHUNK_SIZE)
+    if not chunk.lstrip(b"\xef\xbb\xbf \r\n\t").startswith(b"<"):
+        return (chunk + response.read()).decode("utf-8-sig", "replace")
+    validate_result(chunk[:1024].decode("utf-8-sig", "replace"))
+    parser = etree.XMLPullParser(events=("start", "end"))
+    parser.feed(b"<document>")
+    products = []
+    depth = 0
+    pending = b""
+    try:
+        while chunk:
+            data = pending + chunk
+            # Keep an unfinished processing instruction until its terminator arrives.
+            cut = data.rfind(b"<")
+            if cut >= 0 and (data[cut:] == b"<" or data.startswith(b"<?", cut) and b"?>" not in data[cut:]):
+                data, pending = data[:cut], data[cut:]
+            else:
+                pending = b""
+            parser.feed(re.sub(br"<\?xml\s[^>]*\?>", b"", data))
+            for event, element in parser.read_events():
+                if event == "start":
+                    depth += 1
+                    if depth == 1:
+                        wrapper = element
+                else:
+                    if depth == 2:
+                        products.append(describe_product_element(element, primary_only=True))
+                        wrapper.remove(element)
+                    depth -= 1
+            chunk = response.read(CHUNK_SIZE)
+        # HTTPResponse.read(size) may return EOF without raising IncompleteRead.
+        if getattr(response, "length", 0):
+            raise http.client.IncompleteRead(b"", response.length)
+        parser.feed(pending + b"</document>")
+        parser.close()
+    except etree.ParseError as error:
+        raise EasError("Could not parse EAS XML response: %s" % error) from error
+    return products
 
 
 def split_product_documents(text):
@@ -388,9 +485,18 @@ def split_product_documents(text):
 
 def describe_product(document, primary_only=False):
     """Return product type, product ID and file entries (name, md5) for one product XML."""
-    root = etree.fromstring(document)
+    return describe_product_element(etree.fromstring(document), primary_only)
+
+
+def describe_product_element(root, primary_only):
     # Some products, including VIS frames, also refer to background, PSF and parameter files.
-    primary = set(root.findall("./{*}Data/{*}DataStorage/{*}DataContainer")) if primary_only else set()
+    primary = set()
+    if primary_only:
+        for path in ("./{*}Data/{*}DataStorage/{*}DataContainer",
+                     "./{*}Data/{*}Measurements/{*}DataStorage/{*}DataContainer",
+                     "./{*}Data/{*}DataContainer"):
+            primary.update(root.findall(path))
+    restrict_files = primary_only and (bool(primary) or SHE_CATALOGUE.fullmatch(_local(root.tag)))
     product_type = product_id = None
     files = []
     for element in root.iter():
@@ -400,7 +506,7 @@ def describe_product(document, primary_only=False):
             product_type = text
         elif name == "ProductId" and not product_id:
             product_id = text or element.findtext("{*}LimitedString", "").strip() or "".join(element.itertext()).strip()
-        if primary and element not in primary:
+        if restrict_files and element not in primary:
             continue
         for child in element:
             if _local(child.tag) == "FileName" and (child.text or "").strip():
@@ -531,24 +637,39 @@ def resolve_credentials(args):
     return username, password
 
 
-def read_shell_urls(path):
-    """Read the DSS URL block saved by the page without executing any shell commands."""
-    urls = []
+def read_saved_urls(path, shell=False):
+    """Read an exported list locally. Never evaluate shell commands."""
+    urls = {}
     with open(path, encoding="utf-8-sig") as source:
-        for line in source:
-            if line.strip() == "remote-name-all":
-                break
+        if shell:
+            for line in source:
+                if line.strip() == "remote-name-all":
+                    break
         for line in source:
             line = line.strip()
-            if line == "EOF":
+            if not line:
+                continue
+            if shell and line == "EOF":
                 if urls:
-                    return urls
+                    return list(urls)
                 break
-            match = re.fullmatch(r'url = "([^"\s?#\\]+)"', line)
-            if not match or not match[1].startswith(BASE_DSS_URL) or match[1].endswith("/"):
+            match = re.fullmatch(r'url = "([^"]+)"', line) if shell else None
+            if shell and not match:
                 raise ValueError("Invalid DSS file URL in the saved shell script.")
-            urls.append(match[1])
-    raise ValueError("No complete DSS file list found. Use Shell, Data and Save Script on the results page.")
+            url = match[1] if match else line
+            if not url.startswith(BASE_DSS_URL) or re.search(r'[\s?#"\\]', url):
+                raise ValueError("Expected one DSS file URL per line.")
+            name = urllib.parse.unquote(url.rsplit("/", 1)[-1])
+            if name in ("", ".", "..") or re.search(r'[/\\\x00-\x1f]', name):
+                raise ValueError("Invalid DSS filename.")
+            urls[url] = None
+    if not shell and urls:
+        return list(urls)
+    raise ValueError("No complete DSS file list found. Use a DbView FITS export or Shell, Data and Save Script.")
+
+
+def read_shell_urls(path):
+    return read_saved_urls(path, shell=True)
 
 
 def build_parser():
@@ -561,7 +682,11 @@ def build_parser():
         default="",
         help="Optional product query, e.g. 'Header.DataSetRelease=DR1_R1'. Empty matches all products.",
     )
-    parser.add_argument("--from_shell", metavar="PATH", help="Reuse DSS links from a saved eas_download.sh without querying EAS")
+    saved = parser.add_mutually_exclusive_group()
+    saved.add_argument("--from_shell", metavar="PATH", help="Reuse DSS links from eas_download.sh without querying EAS")
+    saved.add_argument("--from_list", metavar="PATH", help="Read a DbView FITS export or a plain list of DSS URLs")
+    parser.add_argument("--lookup", choices=("auto", "links", "table"), default="auto",
+                        help="Data lookup: automatic, filenames only, or product IDs and filenames")
     parser.add_argument("--download", choices=("xml", "data", "both"), help="What to retrieve (default: xml, data with --from_shell)")
     parser.add_argument("--xml_output_dir", default="eas-xml", help="Directory for XML output (default: eas-xml)")
     parser.add_argument("--data_output_dir", default="eas-data", help="Directory for DSS data output (default: eas-data)")
@@ -578,15 +703,17 @@ def build_parser():
 
 def collect_files(session, args, log):
     """Run the REST query and return (data file entries, found product count)."""
-    def run(url):
-        return run_rest_job(session, url, args.poll_interval, timeout=args.job_timeout, log=log)
+    def run(url, read_products=False):
+        return run_rest_job(session, url, args.poll_interval, timeout=args.job_timeout, log=log,
+                            read_products=read_products)
 
     want_xml = args.download in ("xml", "both") and not args.list_only
     query = args.query
     product_count = None
     selected = None
     text = None
-    if not want_xml and 0 < args.max_files <= ID_LOOKUP_LIMIT:
+    strategy = "metadata" if want_xml else lookup_strategy(args.data_product, query, args.max_files, args.lookup)
+    if strategy == "preview":
         log("Finding matching EAS product IDs for up to %d files..." % args.max_files)
         id_url = build_rest_url(args.data_product, query, args.project, fields=PRODUCT_ID_FIELD)
         selected, product_count = parse_product_ids(run(id_url), args.max_files)
@@ -595,18 +722,20 @@ def collect_files(session, args, log):
         # Skip the slow FileName projection. Read filenames from the selected products' XML.
         query = product_id_query(selected)
         log("Reading XML for %d of %d matching products..." % (len(selected), product_count))
-    elif not want_xml:
-        log("Querying EAS for data file names (one async job)...")
+    elif strategy in ("links", "table"):
+        links_only = strategy == "links"
+        log("Querying EAS for filenames only..." if links_only else "Querying EAS for product IDs and filenames...")
         try:
-            text = run(build_listing_url(args.data_product, query, args.project))
+            text = run(build_listing_url(args.data_product, query, args.project, links_only=links_only))
         except EasJobError as error:
             if not re.search(r"\bfields\b|DataStorage|DataContainer|FileName", str(error), re.I):
                 raise
             log("EAS rejected the file fields. Requesting XML for the same products.")
         if text is not None and not text.lstrip().startswith("<"):
-            files = parse_file_listing(text)
-            product_ids = {item["product_id"] for item in files if item["product_id"]}
-            return [{"url": dss_url(item["name"]), "md5": None} for item in files], len(product_ids) or len(files)
+            product_ids = set()
+            files = parse_file_listing(text, links_only, product_ids)
+            count = None if links_only else len(product_ids) or len(files)
+            return [{"url": dss_url(item["name"]), "md5": None} for item in files], count
 
     if text is None:
         metadata_url = build_metadata_url(args.data_product, query, args.project)
@@ -614,12 +743,16 @@ def collect_files(session, args, log):
             raise EasError("The selected IDs exceed the REST URL size. Reduce --max_files.")
         if not selected:
             log("Querying EAS for product metadata (one async job)...")
-        text = run(metadata_url)
-    documents = split_product_documents(text)
+        text = run(metadata_url, read_products=not want_xml)
     if want_xml:
-        products = save_xml_products(documents, args.xml_output_dir, args.data_product, log)
+        products = save_xml_products(split_product_documents(text), args.xml_output_dir, args.data_product, log)
     else:
-        products = [describe_product(document, primary_only=True) for document in documents]
+        if isinstance(text, list):
+            products = text
+        elif not text.strip() or text.lstrip().startswith("<"):
+            products = [describe_product(document, primary_only=True) for document in split_product_documents(text)]
+        else:
+            raise EasError("Expected product XML from EAS. Try --lookup table.")
         if selected and (not products or any(product["product_id"] not in selected for product in products)):
             raise EasError("The returned XML did not match the requested product IDs.")
     seen, entries = set(), []
@@ -637,11 +770,11 @@ def main(argv=None, files=None, log=print):
     args = build_parser().parse_args(argv)
     if args.max_files < 0:
         raise SystemExit("--max_files must be positive or zero for no limit.")
-    if args.from_shell is not None:
+    if args.from_shell is not None or args.from_list is not None:
         if files is not None or EMBEDDED_JOB or args.data_product or args.query or args.download in ("xml", "both"):
-            raise SystemExit("--from_shell is for data files only. Use the standalone downloader without a query.")
+            raise SystemExit("Saved lists are for data files only. Use the standalone downloader without a query.")
         try:
-            files = read_shell_urls(args.from_shell)
+            files = read_shell_urls(args.from_shell) if args.from_shell is not None else read_saved_urls(args.from_list)
         except (OSError, ValueError) as error:
             raise SystemExit("Cannot read saved file list: %s" % error)
         args.download = "data"
@@ -674,7 +807,10 @@ def main(argv=None, files=None, log=print):
     try:
         if files is None:
             entries, product_count = collect_files(session, args, log)
-            log("Found %d product(s) and %d data file(s)" % (product_count, len(entries)))
+            if product_count is None:
+                log("Found %d distinct data file(s)" % len(entries))
+            else:
+                log("Found %d product(s) and %d data file(s)" % (product_count, len(entries)))
             if args.max_files:
                 entries = entries[:args.max_files]
             if args.list_only:

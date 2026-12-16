@@ -10,6 +10,19 @@ const { chromium } = require("playwright-core");
 const root = path.resolve(__dirname, "..");
 const idField = "Header.ProductId.LimitedString";
 const fileField = "Data.DataStorage.DataContainer.FileName";
+const sheProduct = "DpdSheMetaCalFinalCatalog";
+const sheField = "Data.Measurements.DataStorage.DataContainer.FileName";
+const shePlan = "SHE_EmpiricalCalibMetaCal_EUCLID_1.0.6-DATA_RELEASE-example-PLAN-000002";
+const sheXml = id => `<?xml version="1.0" encoding="utf-8"?>
+  <she:DpdSheMetaCalFinalCatalog xmlns:she="urn:she">
+    <Header><ProductId><LimitedString>${id}</LimitedString></ProductId></Header>
+    <Data><Measurements><DataStorage>
+      <DataContainer checksumMethod="MD5" checksumValue="0123456789abcdef0123456789abcdef">
+        <FileName>${id}.fits</FileName>
+      </DataContainer>
+    </DataStorage></Measurements></Data>
+    <Parameters><Parameter><Files><FileName>settings.xml</FileName></Files></Parameter></Parameters>
+  </she:DpdSheMetaCalFinalCatalog>`;
 const ids = Array.from({ length: 12057 }, (_, index) => "prod-" + index);
 const idList = [idField, ...ids].map(id => '"' + id + '"').join("\r\n");
 const listing = products => [idField + "," + fileField, ...products.map(id => id + "," + id + ".fits")].join("\n");
@@ -74,6 +87,155 @@ async function submit(page) {
   await page.click("#submitBtn");
   await page.waitForFunction(() => !document.querySelector("#submitBtn").disabled);
 }
+
+async function selectShePlan(page) {
+  await page.selectOption("#dataProductType", "SHE");
+  await page.selectOption("#dataProduct", sheProduct);
+  await page.fill("#query", "Header.PlanId=" + shePlan);
+}
+
+test("a SHE plan streams 7,000 products in one REST job and changes limits without more queries", async t => {
+  const replies = [
+    { json: { status: "RUNNING", url: "/REST?job_id=she" } },
+    { json: { status: "FINISHED", url: "/REST?result=she" } },
+    { body: ids.slice(0, 7000).map(sheXml).join(""), contentType: "application/xml" },
+  ];
+  const { page, requests } = await openPage(t, () => replies.shift() || { status: 500 }, "");
+  page.setDefaultTimeout(15000);
+  await selectShePlan(page);
+  assert.match(await page.innerText("#fileLimitHint"), /One REST job reads product XML/);
+  await submit(page);
+  assert.equal(await page.innerText("#errorText"), "");
+  assert.equal(requests.length, 3);
+  assert.deepEqual(Object.fromEntries(requests[0].searchParams), {
+    class_name: sheProduct, "Header.PlanId": shePlan, PROJECT: "EUCLID", make_asy: "True",
+  });
+  assert.match(await page.innerText("#statusText"), /Product XML complete .*1 EAS job.*7000 matching products/);
+  assert.equal(await page.innerText("#queryJobCount"), "1");
+  assert.equal(await page.innerText("#queryReturnedRows"), "7000");
+  assert.equal(await page.innerText("#queryDownloadableFiles"), "7000");
+  assert.equal(await page.locator(".download-item").count(), 500);
+  assert.equal(await page.evaluate(() => querySession.xmlText), null);
+  assert.equal(await page.evaluate(() => querySession.files.every((file, i) =>
+    file.fileName === `prod-${i}.fits` && file.md5 === "0123456789abcdef0123456789abcdef")), true);
+  assert.equal(await page.evaluate(() => copyableScript.includes("settings.xml")), false);
+  await page.uncheck("#download-product-1");
+  await page.fill("#maximumFiles", "10");
+  await page.press("#maximumFiles", "Enter");
+  assert.equal(await page.innerText("#queryDownloadableFiles"), "10");
+  assert.equal(await page.innerText("#downloadSelectedBtn"), "Download Selected (9)");
+  await page.fill("#maximumFiles", "");
+  assert.equal(await page.innerText("#downloadSelectedBtn"), "Download Selected (6999)");
+  assert.match(await page.innerText("#statusText"), /No new EAS request/);
+  assert.equal(requests.length, 3);
+});
+
+test("explicit SHE modes use the measurement field and generated query scripts preserve the choice", async t => {
+  const { page, requests } = await openPage(t, target => target.searchParams.get("fields") === sheField
+    ? { body: `"${sheField}"\r\n"one.fits"\r\n"two.fits"\r\n"one.fits"` }
+    : { body: `${idField},${sheField}\na,one.fits\nb,two.fits` }, "1");
+  await selectShePlan(page);
+  await page.selectOption("#lookupMode", "links");
+  const [download] = await Promise.all([page.waitForEvent("download"), page.click("#saveQueryBtn")]);
+  const source = fs.readFileSync(await download.path(), "utf8");
+  assert.match(source, /"lookup": "links"/);
+  assert.doesNotMatch(source, /dummy-browser-password/);
+  assert.equal(requests.length, 0);
+  await submit(page);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].searchParams.get("fields"), sheField);
+  assert.equal(await page.innerText("#queryReturnedRows"), "—");
+  assert.equal(await page.innerText("#queryDownloadableFiles"), "1");
+  assert.ok(await page.isDisabled("#downloadSelectedXmlBtn"));
+  await page.fill("#maximumFiles", "");
+  assert.equal(await page.innerText("#queryDownloadableFiles"), "2");
+  await page.selectOption("#lookupMode", "table");
+  await submit(page);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].searchParams.get("fields"), idField + ":" + sheField);
+  assert.equal(await page.innerText("#queryReturnedRows"), "2");
+});
+
+test("exact product IDs skip the initial search and reuse complete XML for ZIP", async t => {
+  const { page, requests } = await openPage(t, () => ({ body: sheXml("one") }), "1");
+  await selectShePlan(page);
+  await page.fill("#query", idField + "=one");
+  await submit(page);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].searchParams.has("fields"), false);
+  assert.equal(requests[0].searchParams.get(idField), "one");
+  assert.equal(await page.evaluate(() => querySession.xmlText), sheXml("one"));
+  await page.evaluate(() => {
+    window.createZipBuilder = () => ({
+      addText(name, text) { window.savedXml = { name, text }; },
+      finish() { return new Blob(); },
+    });
+    window.downloadBlob = () => {};
+  });
+  await page.click("#downloadSelectedXmlBtn");
+  const saved = await page.evaluate(() => window.savedXml);
+  assert.equal(saved.name, "one.xml");
+  assert.match(saved.text, /<FileName>one\.fits/);
+  assert.equal(requests.length, 1);
+});
+
+test("native DbView export opens only on click, limits rows and sends filters without credentials", async t => {
+  const { page, requests } = await openPage(t, () => ({ status: 500 }), "");
+  await selectShePlan(page);
+  await page.evaluate(() => { window.open = (...args) => { window.dbExport = args; }; });
+  await page.click("#fileTools summary");
+  await page.click("#dbViewExportBtn");
+  const [url, target, features] = await page.evaluate(() => window.dbExport);
+  const link = new URL(url);
+  assert.equal(link.origin + link.pathname, "https://eas-dps-cus-ops.esac.esa.int/DbView");
+  assert.equal(target, "_blank");
+  assert.equal(features, "noopener,noreferrer");
+  assert.deepEqual(Object.fromEntries(link.searchParams), {
+    [sheProduct + ".Header.PlanId"]: shePlan, [sheProduct + ".Header.PlanId.op"]: "=",
+    project: "EUCLID", mainpref_numrows: "10000", mainpref_fcontext_project_only: "yes",
+    class_str: sheProduct, mode: "table_res", Exportselect: "FITS",
+  });
+  assert.doesNotMatch(url, /dummy-browser-password|fixture/);
+  await page.fill("#maximumFiles", "10");
+  await page.click("#dbViewExportBtn");
+  assert.equal(new URL(await page.evaluate(() => window.dbExport[0])).searchParams.get("mainpref_numrows"), "10");
+  assert.equal(requests.length, 0);
+});
+
+test("saved Shell and plain DbView lists merge offline and do not execute or allow foreign links", async t => {
+  const { page, requests } = await openPage(t, () => ({ status: 500 }), "");
+  const url = "https://euclidsoc.esac.esa.int/";
+  await page.fill("#username", "");
+  await page.fill("#password", "");
+  await page.click("#fileTools summary");
+  const list = (name, data) => ({ name, mimeType: "text/plain", buffer: Buffer.from(data) });
+  await page.setInputFiles("#fileListInput", [
+    list("export.txt", `${url}a.fits\r\n${url}b.fits\r\n`),
+    list("eas_download.sh", `false\nremote-name-all\nurl = "${url}a.fits"\nurl = "${url}c.fits"\nEOF\nexit 1`),
+  ]);
+  await page.waitForFunction(() => document.querySelector("#queryDownloadableFiles").textContent === "3");
+  assert.equal(await page.innerText("#queryJobCount"), "0");
+  assert.equal(await page.innerText("#queryReturnedRows"), "—");
+  assert.equal(await page.isDisabled("#commandDownloadXmlBtn"), true);
+  assert.equal(await page.isDisabled("#commandDownloadBothBtn"), true);
+  const expected = ["a", "b", "c"].map(name => url + name + ".fits");
+  assert.deepEqual(await page.evaluate(() => querySession.files.map(f => f.url)), expected);
+  const script = await page.evaluate(() => copyableScript);
+  const check = spawnSync("python3", ["-", "--list_only"], { input: script, encoding: "utf8",
+    env: { PATH: process.env.PATH }, timeout: 3000 });
+  assert.equal(check.status, 0, check.stderr);
+  assert.deepEqual(check.stdout.trim().split("\n"), expected);
+  await page.fill("#username", "new-user");
+  await page.fill("#password", "new-password");
+  await page.press("#password", "Enter");
+  assert.equal(await page.innerText("#queryDownloadableFiles"), "3");
+  for (const bad of ["https://example.org/a", url + "private?query", "remote-name-all\nurl = \"a\""]) {
+    await page.setInputFiles("#fileListInput", list("bad.txt", bad));
+    await page.waitForFunction(() => document.querySelector("#errorText").textContent.length > 0);
+    assert.equal(await page.innerText("#queryDownloadableFiles"), "3");
+  }
+  assert.equal(requests.length, 0);
+});
 
 test("a preview link preselects the limit and filters without accepting credentials or running a job", async t => {
   const { page, requests } = await openPage(t, () => ({ status: 500 }));
@@ -160,6 +322,20 @@ test("ten-file preview uses two sequential REST jobs and pins the returned files
   assert.equal(check.status, 0, check.stderr);
   assert.deepEqual(check.stdout.trim().split("\n"), ids.slice(0, 10).map(id => `https://euclidsoc.esac.esa.int/${id}.fits`));
   assert.equal(await page.evaluate(() => "auth" in querySession), false);
+  await page.fill("#maximumFiles", "2");
+  assert.equal(await page.innerText("#queryDownloadableFiles"), "2");
+  await page.fill("#maximumFiles", "10");
+  assert.equal(await page.innerText("#queryDownloadableFiles"), "10");
+  await page.fill("#maximumFiles", "");
+  assert.match(await page.innerText("#statusText"), /earlier preview/);
+  assert.equal(requests.length, 6);
+});
+
+test("a file shared by two products is downloaded once without losing the product count", async t => {
+  const { page } = await openPage(t, () => ({ body: `${idField},${fileField}\na,same.fits\nb,same.fits\nc,` }), "");
+  await submit(page);
+  assert.equal(await page.innerText("#queryReturnedRows"), "3");
+  assert.equal(await page.innerText("#queryDownloadableFiles"), "1");
 });
 
 test("unlimited query accepts CSV directly from a poll, with no row cap", async t => {
@@ -566,4 +742,9 @@ test("drag, reset and keyboard resizing change actual content width and mobile v
   await page.setViewportSize({ width: 390, height: 844 });
   await page.click("#queryBuilder summary");
   await page.waitForFunction(() => document.documentElement.scrollWidth === 390);
+  await page.click("#fileTools summary");
+  await page.setViewportSize({ width: 320, height: 740 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  assert.equal(await page.evaluate(() => document.querySelector(".brand-name").getBoundingClientRect().right <
+    document.querySelector("#themeToggle").getBoundingClientRect().left), true);
 });
