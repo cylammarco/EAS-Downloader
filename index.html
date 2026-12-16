@@ -1054,8 +1054,8 @@
           </p>
 
           <div class="actions">
+            <button id="resumeQueryBtn" class="primary-btn" type="button" hidden>Resume Query</button>
             <button id="submitBtn" class="primary-btn" type="submit">Run Query</button>
-            <button id="resumeQueryBtn" class="primary-btn" type="submit" hidden>Resume Query</button>
             <button id="stopQueryBtn" class="ghost-btn" type="button" disabled>Stop Query</button>
             <button id="saveQueryBtn" class="ghost-btn" type="button">Save Query Script</button>
           </div>
@@ -1854,6 +1854,19 @@
         };
       }
 
+      function setInterruptedQuery(progress) {
+        interruptedQuery = progress;
+        // The first submit button handles Enter. Never default to a second submission while paused.
+        resumeQueryBtn.type = progress ? "submit" : "button";
+        resumeQueryBtn.hidden = !progress;
+        submitBtn.textContent = progress ? "Start New Query" : "Run Query";
+      }
+
+      function pausedQueryStatus() {
+        return `Stopped polling. Last update from EAS — ${interruptedQuery.job.lastUpdate}. ` +
+          "Keep this tab open and unchanged. Use Resume Query to check the same job after reconnecting.";
+      }
+
       function clearQueryResults() {
         if (downloadInProgress) {
           return;
@@ -1863,9 +1876,7 @@
           updateError("");
           updateStatus("Waiting for input.");
         }
-        interruptedQuery = null;
-        resumeQueryBtn.hidden = true;
-        submitBtn.textContent = "Run Query";
+        setInterruptedQuery(null);
         downloadPanel.hidden = true;
         downloadList.replaceChildren();
         downloadSummary.textContent = "";
@@ -2076,7 +2087,9 @@
           const script = buildPythonDownloadScript(job);
           downloadBlob(new Blob([script], { type: "text/plain" }), "eas_query.py");
           updateError("");
-          updateStatus("Saved eas_query.py without contacting EAS. Run python3 eas_query.py --username USER to search and download.");
+          updateStatus(interruptedQuery
+            ? `Saved eas_query.py. Running it starts a separate search. ${pausedQueryStatus()}`
+            : "Saved eas_query.py without contacting EAS. Run python3 eas_query.py --username USER to search and download.");
         } catch (error) {
           updateError(error.message);
         }
@@ -2367,7 +2380,8 @@
           try {
             return await fetchText(url, authHeaderValue, signal);
           } catch (error) {
-            if (!isTransientReadError(error) || retries >= MAX_TRANSIENT_READ_RETRIES) {
+            const disconnected = error instanceof TypeError && navigator.onLine === false;
+            if (disconnected || !isTransientReadError(error) || retries >= MAX_TRANSIENT_READ_RETRIES) {
               throw error;
             }
 
@@ -2406,16 +2420,25 @@
 
       async function runAsyncEasRequest(requestUrl, authHeaderValue, statusPrefix, signal, job = {}) {
         throwIfAborted(signal);
-        const startedAt = Date.now();
+        // A resume gets a fresh timeout but keeps the original clock, poll count and backoff.
+        job.startedAt ??= Date.now();
+        job.polls ??= 0;
+        job.pollIntervalMs ??= POLL_INTERVAL_MS;
+        const elapsed = () => Math.round((Date.now() - job.startedAt) / 1000);
         const controller = new AbortController();
         const stop = () => controller.abort();
         signal?.addEventListener("abort", stop, { once: true });
         const timer = setTimeout(stop, JOB_TIMEOUT_MS);
-        let pollIntervalMs = POLL_INTERVAL_MS;
-        let attempts = 0;
         let missingJobRetries = 0;
         let jobUrl = job.pollUrl;
         job.canResume = false;
+        const poll = () => {
+          job.polls += 1;
+          updateStatus(`${statusPrefix}: checking poll ${job.polls} · ${elapsed()}s elapsed`);
+          return fetchTextWithTransientRetry(
+            jobUrl, authHeaderValue, controller.signal, `${statusPrefix}: poll ${job.polls}`
+          );
+        };
         const readResult = async () => {
           const result = await fetchTextWithTransientRetry(
             job.resultUrl, authHeaderValue, controller.signal, `${statusPrefix} result`
@@ -2428,10 +2451,12 @@
             updateStatus(`${statusPrefix}: resuming result retrieval…`);
             return await readResult();
           }
-          updateStatus(jobUrl ? `${statusPrefix}: resuming polling…` : `${statusPrefix}: submitting to EAS…`);
+          if (!jobUrl) {
+            updateStatus(`${statusPrefix}: submitting to EAS…`);
+          }
           // A lost response can still leave a job running. Never retry the submission.
           let text = jobUrl
-            ? await fetchTextWithTransientRetry(jobUrl, authHeaderValue, controller.signal, statusPrefix)
+            ? await poll()
             : await fetchText(requestUrl, authHeaderValue, controller.signal);
           while (true) {
             throwIfAborted(controller.signal);
@@ -2442,12 +2467,13 @@
 
             const payload = parseResponsePayload(text);
             const status = String(payload?.status || "").trim().toUpperCase();
-            const elapsed = Math.round((Date.now() - startedAt) / 1000);
+            const summary = `${elapsed()}s elapsed · ${job.polls} poll${job.polls === 1 ? "" : "s"}`;
             if (status === "FINISHED") {
               if (!payload.url) {
                 throw new Error(`${statusPrefix}: EAS returned no result URL.`);
               }
-              updateStatus(`${statusPrefix}: retrieving results after ${elapsed}s…`);
+              job.lastUpdate = `${statusPrefix}: FINISHED · ${summary}`;
+              updateStatus(`${job.lastUpdate} · retrieving results…`);
               job.resultUrl = normalizeEasTargetUrl(payload.url, jobUrl || requestUrl);
               return await readResult();
             }
@@ -2472,15 +2498,12 @@
             }
 
             const phase = missingJobRetries ? "waiting for job registration" : status;
-            const next = Math.ceil(pollIntervalMs / 1000);
-            updateStatus(`${statusPrefix}: ${phase} · ${elapsed}s elapsed · ${attempts} polls · next check in ${next}s`);
-            await delay(pollIntervalMs, controller.signal);
-            pollIntervalMs = Math.min(pollIntervalMs * 1.5, MAX_POLL_INTERVAL_MS);
-            attempts += 1;
-            updateStatus(`${statusPrefix}: checking poll ${attempts} · ${Math.round((Date.now() - startedAt) / 1000)}s elapsed`);
-            text = await fetchTextWithTransientRetry(
-              jobUrl, authHeaderValue, controller.signal, `${statusPrefix}: poll ${attempts}`
-            );
+            const next = Math.ceil(job.pollIntervalMs / 1000);
+            job.lastUpdate = `${statusPrefix}: ${phase} · ${summary}`;
+            updateStatus(`${job.lastUpdate} · next check in ${next}s`);
+            await delay(job.pollIntervalMs, controller.signal);
+            job.pollIntervalMs = Math.min(job.pollIntervalMs * 1.5, MAX_POLL_INTERVAL_MS);
+            text = await poll();
           }
         } catch (error) {
           job.canResume = Boolean(jobUrl || job.resultUrl) && (controller.signal.aborted || isTransientReadError(error));
@@ -3045,7 +3068,8 @@
 
         const queryAbortController = new AbortController();
         activeQueryAbortController = queryAbortController;
-        const progress = (event.submitter === resumeQueryBtn && interruptedQuery) || { jobCount: 0 };
+        const resuming = interruptedQuery && event.submitter !== submitBtn;
+        const progress = resuming ? interruptedQuery : { jobCount: 0, startedAt: Date.now() };
         try {
           const maximumFiles = parseMaximumFiles(maximumFilesInput.value);
           clearQueryResults();
@@ -3056,7 +3080,6 @@
           stopQueryBtn.disabled = false;
 
           const auth = encodeAuth(username, password);
-          const queryStartedAt = Date.now();
           const { files, productCount, jobCount, capped } = await queryFiles(
             dataProduct, query, project, maximumFiles, auth, queryAbortController.signal, progress
           );
@@ -3075,19 +3098,18 @@
           };
           queryInProgress = false;
           renderDownloadResults(querySession);
-          const elapsedSeconds = Math.max(1, Math.round((Date.now() - queryStartedAt) / 1000));
+          const elapsedSeconds = Math.max(1, Math.round((Date.now() - progress.startedAt) / 1000));
+          const duration = `${elapsedSeconds}s${resuming ? " (including pauses)" : ""}`;
           updateStatus(
-            `${progress.preview ? "XML preview" : "Full file listing"} complete in ${elapsedSeconds}s using ${jobCount} EAS job${jobCount === 1 ? "" : "s"}. ` +
+            `${progress.preview ? "XML preview" : "Full file listing"} complete in ${duration} using ${jobCount} EAS job${jobCount === 1 ? "" : "s"}. ` +
               `${productCount} matching product${productCount === 1 ? "" : "s"}. Showing ${files.length} DSS file${files.length === 1 ? "" : "s"}.`
           );
         } catch (error) {
-          // Keep only job URLs and the bounded ID selection in this tab, never credentials.
+          // Keep progress in this tab only. Never include credentials in the job state.
           if (progress.job?.canResume) {
-            interruptedQuery = progress;
-            resumeQueryBtn.hidden = false;
-            submitBtn.textContent = "Start New Query";
+            setInterruptedQuery(progress);
             updateError(isAbortError(error) ? "" : error.message);
-            updateStatus("Stopped polling. EAS may still be processing the job. Resume Query checks the existing job.");
+            updateStatus(pausedQueryStatus());
             return;
           }
           if (isAbortError(error)) {

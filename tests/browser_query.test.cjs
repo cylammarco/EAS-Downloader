@@ -361,6 +361,84 @@ test("stop cancels pending work without starting a second job", async t => {
   assert.equal(await page.evaluate(() => interruptedQuery), null);
 });
 
+test("after 88 polls, Stop preserves the last reply and Enter resumes the same bulk job", async t => {
+  const { page, requests } = await openPage(t, async (_, n) => {
+    if (n === 89) {
+      // One submission and 88 polls. Hold the next delay so we can pause at the reported time.
+      await page.evaluate(() => {
+        window.elapsedSeconds = 1443;
+        const timer = window.setTimeout;
+        window.setTimeout = (fn, ms, ...args) => timer(fn, ms <= 15000 ? 60000 : ms, ...args);
+      });
+    }
+    return n <= 90
+      ? { json: { status: "RUNNING", url: "/REST?job_id=bulk" } }
+      : { body: listing(["p1"]) };
+  }, "");
+  await page.evaluate(() => {
+    const start = Date.now();
+    window.elapsedSeconds = 0;
+    Date.now = () => start + window.elapsedSeconds * 1000;
+  });
+  await page.press("#password", "Enter");
+  await page.waitForFunction(() => document.querySelector("#statusText").textContent.includes("88 polls"),
+    null, { timeout: 15000 });
+  await page.click("#stopQueryBtn");
+  await page.waitForSelector("#resumeQueryBtn");
+  const paused = await page.innerText("#statusText");
+  assert.match(paused, /Full file listing \(no file limit\): RUNNING · 1443s elapsed · 88 polls/);
+  assert.doesNotMatch(paused, /next check|job_id|dummy-browser-password|fixture/);
+  assert.equal(requests.length, 89);
+  assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
+  const [download] = await Promise.all([page.waitForEvent("download"), page.click("#saveQueryBtn")]);
+  const script = fs.readFileSync(await download.path(), "utf8");
+  assert.doesNotMatch(script, /job_id=bulk|dummy-browser-password/);
+  assert.match(await page.innerText("#statusText"), /separate search.*1443s elapsed · 88 polls/);
+
+  await page.evaluate(() => { window.elapsedSeconds = 3600; });
+  await page.press("#password", "Enter");
+  await page.waitForFunction(() => document.querySelector("#statusText").textContent.includes("89 polls"));
+  assert.match(await page.innerText("#statusText"), /3600s elapsed · 89 polls · next check in 15s/);
+  await page.click("#stopQueryBtn");
+  await page.click("#resumeQueryBtn");
+  await page.waitForSelector("#downloadPanel");
+  assert.equal(requests.length, 91);
+  assert.ok(requests.slice(1).every(url => url.search === "?job_id=bulk"));
+  assert.match(await page.innerText("#statusText"), /3600s \(including pauses\) using 1 EAS job/);
+  assert.equal(await page.innerText("#queryDownloadableFiles"), "1");
+});
+
+test("a failed poll while offline pauses immediately and can resume without another submission", async t => {
+  const { page, requests } = await openPage(t, (_, n) => n === 1
+    ? { json: { status: "RUNNING", url: "/REST?job_id=offline" } }
+    : { body: listing(["p1"]) }, "");
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.offlineAttempts = 0;
+    window.fetch = async (url, opts) => {
+      if (opts?.body && JSON.parse(opts.body).url.includes("job_id=")) {
+        Object.defineProperty(navigator, "onLine", { configurable: true, value: false });
+        window.offlineAttempts++;
+        throw new TypeError("Failed to fetch");
+      }
+      return original(url, opts);
+    };
+    window.reconnect = () => {
+      delete navigator.onLine;
+      window.fetch = original;
+    };
+  });
+  await submit(page);
+  assert.equal(await page.evaluate(() => window.offlineAttempts), 1);
+  assert.match(await page.innerText("#statusText"), /Stopped polling.*RUNNING.*Resume Query/);
+  await page.evaluate(() => window.reconnect());
+  await page.click("#resumeQueryBtn");
+  await page.waitForSelector("#downloadPanel");
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].search, "?job_id=offline");
+  assert.equal(await page.innerText("#queryJobCount"), "1");
+});
+
 test("the deadline aborts an in-flight poll and re-enables the form", async t => {
   const { page, requests } = await openPage(t, (_, n) => n === 1
     ? { json: { status: "RUNNING", url: "/REST?job_id=1" } }

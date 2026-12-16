@@ -159,8 +159,8 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn("const MAX_POLL_INTERVAL_MS = 15000;", INDEX_HTML)
         self.assertIn("const JOB_TIMEOUT_MS = 30 * 60 * 1000;", INDEX_HTML)
         self.assertIn("async function runAsyncEasRequest", INDEX_HTML)
-        self.assertIn("let pollIntervalMs = POLL_INTERVAL_MS;", INDEX_HTML)
-        self.assertIn("Math.min(pollIntervalMs * 1.5, MAX_POLL_INTERVAL_MS)", INDEX_HTML)
+        self.assertIn("job.pollIntervalMs ??= POLL_INTERVAL_MS;", INDEX_HTML)
+        self.assertIn("Math.min(job.pollIntervalMs * 1.5, MAX_POLL_INTERVAL_MS)", INDEX_HTML)
         self.assertIn("setTimeout(stop, JOB_TIMEOUT_MS)", INDEX_HTML)
         self.assertIn("clearTimeout(timer)", INDEX_HTML)
         self.assertIn('if (status === "FINISHED")', INDEX_HTML)
@@ -169,7 +169,8 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn("const MAX_TRANSIENT_READ_RETRIES = 3;", INDEX_HTML)
         self.assertIn("async function fetchTextWithTransientRetry(url, authHeaderValue, signal, label)", INDEX_HTML)
         self.assertIn("error instanceof EasJobError || error.status === 400", INDEX_HTML)
-        self.assertIn("text = await fetchTextWithTransientRetry(", INDEX_HTML)
+        self.assertIn("return fetchTextWithTransientRetry(", INDEX_HTML)
+        self.assertIn("text = await poll();", INDEX_HTML)
 
     def test_browser_zip_does_not_require_unsafe_eval_or_external_stylesheet(self):
         self.assertIn('src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"', INDEX_HTML)

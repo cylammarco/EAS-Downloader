@@ -32,9 +32,14 @@ filter only on fields it indexes. Products without a DR1 documentation card link
 
 The page shows 500 files at a time. While EAS works, the status identifies the current step and elapsed time for that job.
 **Stop Query** stops browser polling. EAS may continue processing a submitted job. A temporary network or HTTP error
-retries the same poll or result URL with backoff. After a stop, timeout or repeated 520 errors, use **Resume Query**
-in the same tab to check the existing job. This option is available only if EAS returned a job or result URL.
-Refreshing the page or changing the inputs clears it. A failed submission is never replayed automatically.
+retries the same poll or result URL with backoff. If the browser reports that it is offline when a network read
+fails, polling pauses immediately. After a stop, timeout or repeated 520 errors, the page keeps the last EAS status,
+elapsed time and poll count visible. Leave that tab open and its inputs unchanged.
+
+Once reconnected, choose **Resume Query** in the same tab to check the existing job. Pressing Enter in a login
+field also resumes a paused job. The elapsed time includes pauses. **Start New Query** submits a separate job.
+Resume requires a job or result URL from EAS and only works while EAS retains the job. Closing or refreshing the
+tab or editing the inputs clears the reference. A failed submission is never replayed automatically.
 If EAS explicitly rejects the bulk listing fields, the XML fallback uses the same product filter.
 
 The page displays direct DSS links. Browser ZIP downloads support up to 25 selected data files or 2,000 matching XML
