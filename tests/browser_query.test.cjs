@@ -371,11 +371,14 @@ test("offline Shell and Python exports each retain all 127,712 URLs without anot
   page.setDefaultTimeout(15000);
   await submit(page);
   await page.context().setOffline(true);
+  await page.fill("#scriptFilename", "vis_dr1");
   await page.click("#commandFormatShellBtn");
+  assert.equal(await page.innerText("#scriptFilenameExtension"), ".sh");
   const [download] = await Promise.all([page.waitForEvent("download"), page.click("#saveScriptBtn")]);
-  assert.equal(download.suggestedFilename(), "eas_download.sh");
+  assert.equal(download.suggestedFilename(), "vis_dr1.sh");
   const saved = await download.path();
   const script = fs.readFileSync(saved, "utf8");
+  assert.ok(script.startsWith("# Project: EUCLID\n# Data product: DpdVisCalibratedQuadFrame\n# Query: Header.DataSetRelease = DR1_R1\n"));
   assert.doesNotMatch(script, /dummy-browser-password|fixture|\/REST\?/);
   assert.match(script, /--fail-early/);
   assert.equal(requests.length, 1);
@@ -387,10 +390,13 @@ test("offline Shell and Python exports each retain all 127,712 URLs without anot
   assert.equal(urls.length, products.length);
   assert.ok(urls.every((url, i) => url === "https://euclidsoc.esac.esa.int/" + products[i] + ".fits"));
   await page.click("#commandFormatPythonBtn");
+  assert.equal(await page.innerText("#scriptFilenameExtension"), ".py");
+  await page.fill("#scriptFilename", "vis_dr1.sh");
   const [pythonDownload] = await Promise.all([page.waitForEvent("download"), page.click("#saveScriptBtn")]);
-  assert.equal(pythonDownload.suggestedFilename(), "eas_download.py");
+  assert.equal(pythonDownload.suggestedFilename(), "vis_dr1.py");
   const pythonPath = await pythonDownload.path();
   const pythonScript = fs.readFileSync(pythonPath, "utf8");
+  assert.ok(pythonScript.startsWith("#!/usr/bin/env python3\n# Project: EUCLID\n# Data product: DpdVisCalibratedQuadFrame\n# Query: Header.DataSetRelease = DR1_R1\n"));
   assert.match(pythonScript, /downloads = \[\s+\{\s+"url": "https:\/\/euclidsoc\.esac\.esa\.int\/vis-0\.fits"/);
   assert.match(pythonScript, /"url": "https:\/\/euclidsoc\.esac\.esa\.int\/vis-127711\.fits"/);
   assert.doesNotMatch(pythonScript, /dummy-browser-password|\/REST\?/);
@@ -404,6 +410,9 @@ test("offline Shell and Python exports each retain all 127,712 URLs without anot
   const pythonUrls = pythonCheck.stdout.trimEnd().split("\n");
   assert.equal(pythonUrls.length, products.length);
   assert.ok(pythonUrls.every((url, i) => url === "https://euclidsoc.esac.esa.int/" + products[i] + ".fits"));
+  await page.fill("#scriptFilename", "../bad-name");
+  await page.click("#saveScriptBtn");
+  assert.match(await page.innerText("#errorText"), /filename without a folder path/);
   assert.equal(requests.length, 1);
 });
 

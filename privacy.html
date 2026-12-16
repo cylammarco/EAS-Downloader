@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Privacy and data use - EAS Downloader</title>
+    <style>
+      :root { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif; }
+      body { max-width: 54rem; margin: 0 auto; padding: 2rem 1.25rem; }
+      h1, h2 { line-height: 1.2; }
+      a { color: #176b8f; }
+      .notice { padding: 1rem; border-left: 4px solid #176b8f; background: color-mix(in srgb, CanvasText 7%, Canvas); }
+      @media (prefers-color-scheme: dark) { a { color: #8bc8e5; } }
+    </style>
+  </head>
+  <body>
+    <p><a href="./index.html">EAS Downloader</a></p>
+    <main>
+      <h1>Privacy and data use</h1>
+      <p>This page describes data flows implemented by this EAS Downloader website.</p>
+
+      <h2>Cookies and browser storage</h2>
+      <p>
+        The application does not set or read cookies and does not use analytics, local storage,
+        session storage, or IndexedDB. Form values remain in the open page's memory. The app has
+        no cookie consent banner because it does not use optional cookies or tracking storage.
+        Hosting and network providers operate their own infrastructure; this project cannot
+        determine or control provider-side processing.
+      </p>
+
+      <h2>Search and login data</h2>
+      <p>
+        When you run a query, the browser sends the EAS username and password as HTTP Basic
+        authentication data, along with the query and request URL, to the EAS Downloader Cloudflare
+        Worker over HTTPS. The Worker forwards the request only to the allow-listed Euclid EAS REST
+        and DSS HTTPS hosts. Those Euclid services receive the credentials and query. The Worker
+        source in this repository does not write credentials or queries to application storage or
+        logs. The Worker configuration enables Cloudflare Observability; the site operator must
+        confirm what telemetry Cloudflare collects and its retention. Cloudflare and Euclid service
+        operational logging and retention are governed by their own arrangements and policies,
+        which this repository does not control.
+      </p>
+      <p>
+        The page does not save credentials in browser storage or include them in generated scripts.
+        Generated scripts can contain the selected query, project and data product, DSS URLs, and
+        available checksums. Review a script before sharing it. Closing the page clears its
+        in-memory form values.
+      </p>
+      <p>
+        A prefilled search link stores its search settings in the URL fragment, which can remain in
+        your browser address bar and history. Credentials are never accepted from that fragment.
+      </p>
+      <p>
+        A generated Python script or shell command runs from your computer and contacts the Euclid
+        EAS or DSS HTTPS service directly. In that case, your computer sends the login to Euclid;
+        the Cloudflare Worker is not part of those command-line requests.
+      </p>
+
+      <h2>Hosting and external links</h2>
+      <p>
+        GitHub Pages serves the website. The page loads its application code, styles, images, and
+        ZIP library from this site's own files; it has no analytics or remotely hosted client
+        scripts. Links to Euclid DbView, documentation, GitHub and provider privacy pages contact
+        those services only when you choose to open a link.
+      </p>
+      <ul>
+        <li><a href="https://docs.github.com/site-policy/privacy-policies/github-privacy-statement" rel="noreferrer">GitHub privacy statement</a></li>
+        <li><a href="https://www.cloudflare.com/privacypolicy/" rel="noreferrer">Cloudflare privacy policy</a></li>
+      </ul>
+
+      <h2>Scope of this notice</h2>
+      <p class="notice">
+        This technical notice describes the repository's current behavior. It is not a complete
+        controller-specific GDPR notice or a legal compliance certification. The site operator
+        must identify the data controller and contact, document the lawful basis and retention
+        period, and confirm processor terms, international transfers, and how people can exercise
+        their rights before representing the service as fully GDPR compliant.
+      </p>
+    </main>
+  </body>
+</html>

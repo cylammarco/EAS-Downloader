@@ -25,11 +25,8 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn('href="http://st-dm.pages.euclid-sgs.uk/ST_DataModel/10.0.2/"', INDEX_HTML)
         self.assertIn('href="http://st-dm.pages.euclid-sgs.uk/data-product-doc/dmdr1/"', INDEX_HTML)
         self.assertIn('href="https://github.com/cylammarco/EAS-Downloader"', INDEX_HTML)
-        self.assertIn('class="github-button"', INDEX_HTML)
-        self.assertIn('class="github-star-control"', INDEX_HTML)
-        self.assertIn('data-icon="octicon-star-fill"', INDEX_HTML)
-        self.assertIn('data-show-count="true"', INDEX_HTML)
-        self.assertIn('src="https://buttons.github.io/buttons.js"', INDEX_HTML)
+        self.assertIn('href="./privacy.html"', INDEX_HTML)
+        self.assertNotIn("buttons.github.io", INDEX_HTML)
         self.assertIn('const DOC_CARD_BASE_URL = "http://st-dm.pages.euclid-sgs.uk/data-product-doc/dmdr1/";', INDEX_HTML)
 
     def test_footer_and_layout_support_adjustable_content_width(self):
@@ -176,7 +173,7 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn("text = await poll();", INDEX_HTML)
 
     def test_browser_zip_does_not_require_unsafe_eval_or_external_stylesheet(self):
-        self.assertIn('src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"', INDEX_HTML)
+        self.assertIn('src="./vendor/fflate-0.8.2.min.js"', INDEX_HTML)
         self.assertIn("new fflate.ZipPassThrough(fileName)", INDEX_HTML)
         self.assertNotIn("JSZip", INDEX_HTML)
         self.assertNotIn("fonts.googleapis.com", INDEX_HTML)
@@ -248,14 +245,17 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn("function buildPythonDownloadScript(job)", INDEX_HTML)
         self.assertIn("const placeholder = /^EMBEDDED_JOB = None$/m;", INDEX_HTML)
         self.assertIn("const { files, checksums = {}, ...metadata } = job;", INDEX_HTML)
+        self.assertIn("function buildQueryComments(job)", INDEX_HTML)
+        self.assertIn("# Query: ${queryCommentValue(query)}", INDEX_HTML)
         self.assertIn("`downloads = ${JSON.stringify(downloads, null, 2)}`", INDEX_HTML)
         self.assertIn('EMBEDDED_JOB["files"] = [download["url"] for download in downloads]', INDEX_HTML)
-        self.assertIn("return scriptSource.replace(placeholder, () => literal);", INDEX_HTML)
+        self.assertIn("const script = scriptSource.replace(placeholder, () => literal);", INDEX_HTML)
 
     def test_selected_file_command_supports_python_shell_data_xml_and_both(self):
         for element_id in (
             "commandFormatPythonBtn", "commandFormatShellBtn", "commandDownloadDataBtn",
             "commandDownloadXmlBtn", "commandDownloadBothBtn", "copyScriptBtn", "saveScriptBtn",
+            "scriptFilename", "scriptFilenameExtension",
         ):
             self.assertIn(f'id="{element_id}"', INDEX_HTML)
         self.assertIn('let commandFormat = "python";', INDEX_HTML)
@@ -269,6 +269,11 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn('"EOF",', INDEX_HTML)
         self.assertIn('EAS_USERNAME', INDEX_HTML)
         self.assertIn('EAS_PASSWORD', INDEX_HTML)
+        self.assertIn("function buildQueryComments(job)", INDEX_HTML)
+        self.assertIn("function buildDownloadScriptFilename(value, format)", INDEX_HTML)
+        self.assertIn("return `${baseName}.${extension}`;", INDEX_HTML)
+        self.assertIn('const extension = pythonSelected ? ".py" : ".sh";', INDEX_HTML)
+        self.assertIn("scriptFilenameHint.textContent = `Save Script uses ${extension}.`;", INDEX_HTML)
 
     def test_script_copy_save_and_preview_keep_full_generated_output_available(self):
         self.assertIn('copyScriptBtn.addEventListener("click", copySelectedDownloadScript);', INDEX_HTML)
@@ -291,6 +296,19 @@ class QueryAndDownloadUiTest(unittest.TestCase):
     def test_proxy_error_identifies_stale_deployed_worker(self):
         self.assertIn("Deployed proxy Worker blocked", INDEX_HTML)
         self.assertIn("Deploy proxy-worker.js containing that host allowlist", INDEX_HTML)
+
+    def test_privacy_notice_and_local_assets_avoid_cookie_banner_and_remote_scripts(self):
+        script_sources = re.findall(r'<script[^>]+src=["\']([^"\']+)', INDEX_HTML)
+        self.assertTrue(script_sources)
+        self.assertTrue(all(not source.startswith(("http://", "https://")) for source in script_sources))
+        self.assertIn('src="./vendor/fflate-0.8.2.min.js"', INDEX_HTML)
+        for storage_api in ("document.cookie", "localStorage", "sessionStorage", "indexedDB", "sendBeacon"):
+            self.assertNotIn(storage_api, INDEX_HTML)
+        self.assertIn('href="./privacy.html"', INDEX_HTML)
+        privacy = (ROOT / "privacy.html").read_text()
+        self.assertIn("does not set or read cookies", privacy)
+        self.assertIn("Cloudflare", privacy)
+        self.assertIn("not a complete", privacy)
 
     def test_html_proxy_errors_are_reduced_to_useful_eas_exception_text(self):
         self.assertIn("function summarizeProxyErrorResponse(responseText, fallbackText)", INDEX_HTML)

@@ -246,6 +246,24 @@
         font-weight: 700;
       }
 
+      .script-filename {
+        display: inline-flex;
+        min-width: min(100%, 16rem);
+        align-items: center;
+        gap: 0.35rem;
+      }
+
+      .script-filename input {
+        width: auto;
+        min-width: 0;
+        flex: 1 1 16rem;
+      }
+
+      .script-filename-extension {
+        font-weight: 700;
+        white-space: nowrap;
+      }
+
       .format-toggle {
         display: inline-flex;
         overflow: hidden;
@@ -720,7 +738,7 @@
         gap: 0.4rem 1rem;
       }
 
-      .footer-links > a:not(.github-button) {
+      .footer-links > a {
         color: #d9e9f7;
         font-size: 0.88rem;
         text-decoration: underline;
@@ -729,20 +747,8 @@
         text-underline-offset: 0.2em;
       }
 
-      .footer-links > a:not(.github-button):hover {
+      .footer-links > a:hover {
         color: #ffffff;
-      }
-
-      .github-star-control {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.3rem;
-      }
-
-      .github-star-control .github-mark {
-        width: 1rem;
-        height: 1rem;
-        filter: brightness(0) invert(1);
       }
 
       .card {
@@ -1191,13 +1197,21 @@
               <button id="commandDownloadBothBtn" class="format-option" type="button" aria-pressed="false" disabled>Both</button>
             </span>
           </div>
+          <div class="command-format" role="group" aria-label="Selected file script filename">
+            <label class="command-format-label" for="scriptFilename">Filename</label>
+            <span class="script-filename">
+              <input id="scriptFilename" type="text" value="eas_download" maxlength="120" autocomplete="off" aria-describedby="scriptFilenameHint" />
+              <span id="scriptFilenameExtension" class="script-filename-extension" aria-hidden="true">.py</span>
+            </span>
+            <span id="scriptFilenameHint" class="hint">Save Script uses the selected format's extension.</span>
+          </div>
           <p id="commandDescription" class="hint">If you would like to download these selected files again, use the Python script below.</p>
           <pre id="commandOutput">Select files to generate a download command.</pre>
           <p class="hint">
             All data files start selected. The script uses the selected DSS links directly, even for a full release.
             XML always covers all matching products. Set EAS_USERNAME first. The Python
             script prompts for a password unless EAS_PASSWORD is already set; curl prompts for shell downloads. No
-            credentials are embedded in the generated command. The Python script
+            credentials are embedded in the generated command. The saved script uses the filename above. The Python script
             is <a href="./download_eas_script.py" download>download_eas_script.py</a> with your query filled in.
           </p>
         </div>
@@ -1221,15 +1235,13 @@
           <a href="https://eas-dps-cus-ops.esac.esa.int/" target="_blank" rel="noopener noreferrer">Euclid DB-View Web Server</a>
           <a href="http://st-dm.pages.euclid-sgs.uk/ST_DataModel/10.0.2/" target="_blank" rel="noopener noreferrer">Data Model 10.0.2</a>
           <a href="http://st-dm.pages.euclid-sgs.uk/data-product-doc/dmdr1/" target="_blank" rel="noopener noreferrer">Data Product Description Document</a>
-          <span class="github-star-control">
-            <a class="github-button" href="https://github.com/cylammarco/EAS-Downloader" data-icon="octicon-star-fill" data-show-count="true" aria-label="Star cylammarco/EAS-Downloader on GitHub">Star</a>
-          </span>
+          <a href="https://github.com/cylammarco/EAS-Downloader" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+          <a href="./privacy.html">Privacy and data use</a>
         </nav>
       </div>
     </footer>
 
-    <script src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"></script>
-    <script async defer src="https://buttons.github.io/buttons.js"></script>
+    <script src="./vendor/fflate-0.8.2.min.js"></script>
     <script src="./data-product-options.js"></script>
     <script>
       const EAS_REST_ORIGIN = "https://eas-dps-rest-ops.esac.esa.int";
@@ -1306,6 +1318,9 @@
       const dbViewExportBtn = document.getElementById("dbViewExportBtn");
       const fileListInput = document.getElementById("fileListInput");
       const saveScriptBtn = document.getElementById("saveScriptBtn");
+      const scriptFilenameInput = document.getElementById("scriptFilename");
+      const scriptFilenameExtension = document.getElementById("scriptFilenameExtension");
+      const scriptFilenameHint = document.getElementById("scriptFilenameHint");
       const showMoreBtn = document.getElementById("showMoreBtn");
       const widthHandle = document.getElementById("widthHandle");
       const builderDetails = document.getElementById("queryBuilder");
@@ -2217,6 +2232,9 @@
 
       function updateCommandFormatControls() {
         const pythonSelected = commandFormat === "python";
+        const extension = pythonSelected ? ".py" : ".sh";
+        scriptFilenameExtension.textContent = extension;
+        scriptFilenameHint.textContent = `Save Script uses ${extension}.`;
         const disabled = !querySession || downloadInProgress || queryInProgress;
         commandFormatPythonBtn.classList.toggle("is-active", pythonSelected);
         commandFormatPythonBtn.setAttribute("aria-pressed", String(pythonSelected));
@@ -2251,6 +2269,28 @@
 
       function getMatchingProductCount() {
         return querySession ? querySession.productCount : 0;
+      }
+
+      function queryCommentValue(value) {
+        return String(value).replace(/[\u0000-\u001f\u007f]/g, (character) => {
+          const escapes = { "\n": "\\n", "\r": "\\r", "\t": "\\t" };
+          return escapes[character] || `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`;
+        });
+      }
+
+      function buildQueryComments(job) {
+        const lines = [];
+        if (job.project) {
+          lines.push(`# Project: ${queryCommentValue(job.project)}`);
+        }
+        if (job.data_product) {
+          lines.push(`# Data product: ${queryCommentValue(job.data_product)}`);
+        }
+        const query = Object.prototype.hasOwnProperty.call(job, "query")
+          ? (String(job.query).trim() || "(match all)")
+          : "saved DSS URL list (no EAS query)";
+        lines.push(`# Query: ${queryCommentValue(query)}`);
+        return lines.join("\n");
       }
 
       function buildScriptJob(selectedFiles) {
@@ -2288,11 +2328,17 @@
           '    EMBEDDED_JOB["files"] = [download["url"] for download in downloads]',
           '    EMBEDDED_JOB["checksums"] = {download["url"]: download["md5"] for download in downloads if download["md5"]}',
         ].join("\n");
-        return scriptSource.replace(placeholder, () => literal);
+        const script = scriptSource.replace(placeholder, () => literal);
+        const shebang = /^#![^\r\n]*\r?\n/;
+        if (!shebang.test(script)) {
+          throw new Error("download_eas_script.py has no Python shebang.");
+        }
+        return script.replace(shebang, (line) => `${line}${buildQueryComments(job)}\n`);
       }
 
       function buildShellDownloadCommand(job, selectedFiles) {
         const lines = [
+          ...buildQueryComments(job).split("\n"),
           "# Set EAS_USERNAME; curl prompts for your password.",
           ': "${EAS_USERNAME:?Set EAS_USERNAME first}"',
         ];
@@ -2414,13 +2460,28 @@
         }
       }
 
+      function buildDownloadScriptFilename(value, format) {
+        const baseName = String(value).trim().replace(/\.(?:py|sh)$/i, "");
+        if (!baseName || baseName === "." || baseName === ".." || /[\\/:*?"<>|\u0000-\u001f\u007f]/.test(baseName) || /[. ]$/.test(baseName)) {
+          throw new Error("Enter a script filename without a folder path or reserved characters.");
+        }
+        const extension = format === "python" ? "py" : "sh";
+        return `${baseName}.${extension}`;
+      }
+
       function saveSelectedDownloadScript() {
         if (!copyableScript) {
           updateError("Select at least one file before saving the script.");
           return;
         }
-        const extension = commandFormat === "python" ? "py" : "sh";
-        downloadBlob(new Blob([copyableScript], { type: "text/plain" }), `eas_download.${extension}`);
+        try {
+          const filename = buildDownloadScriptFilename(scriptFilenameInput.value, commandFormat);
+          downloadBlob(new Blob([copyableScript], { type: "text/plain" }), filename);
+          updateError("");
+          updateStatus(`Saved ${filename}.`);
+        } catch (error) {
+          updateError(error.message);
+        }
       }
 
       async function writeClipboardText(text) {

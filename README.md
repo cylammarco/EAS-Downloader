@@ -87,7 +87,9 @@ After **Run Query**, use **Save Script** in the **Selected-file download script*
 It can generate Python or shell commands for Data, XML, or Both. Data files start selected. The Python script
 embeds the selected DSS links and available MD5 checksums, so even a complete data selection skips any repeat
 search. The saved Python script includes one readable `downloads` entry per selected file, with its DSS URL
-and available MD5 checksum. XML downloads always cover all matching products, including when you choose **Both**.
+and available MD5 checksum. Python and shell scripts include project, data product and query comments. Enter a
+filename stem in **Filename**; **Save Script** adds `.py` or `.sh` for the selected format. XML downloads always
+cover all matching products, including when you choose **Both**.
 
 ### Reuse a saved file list
 
@@ -167,6 +169,22 @@ python3 tools/build_field_catalogue.py
 
 The generator downloads public schema files over HTTP and caches them under `.cache/field-catalogue/`. No EAS account or
 credentials are used.
+
+## Privacy and cookies
+
+The page sets or reads no cookies, analytics identifiers, local storage, session storage or IndexedDB. It loads its
+runtime assets, including the ZIP library, from this repository and has no remotely hosted client scripts. The app
+therefore has no optional cookie or tracking storage that requires a cookie-consent banner.
+
+When a user runs a search, their EAS login and query pass through the Cloudflare Worker to the allow-listed Euclid
+EAS REST or DSS HTTPS host. The repository code does not persist those values or write them to application logs.
+Cloudflare, GitHub Pages and Euclid operational logs and retention are controlled by those providers. Generated
+scripts contain the chosen query and/or selected DSS URLs and checksums, but not credentials. The Worker
+configuration enables Cloudflare Observability; its collection and retention settings need operator review.
+
+See [privacy.html](privacy.html) for the technical data-flow notice. Repository code alone cannot certify full GDPR
+compliance: the service operator still needs to identify the controller and contact, document lawful basis and
+retention, and confirm processor terms, international transfers and data-subject rights.
 
 ## Proxy Worker
 
