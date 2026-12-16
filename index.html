@@ -8,12 +8,6 @@
       rel="icon"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23152238'/%3E%3Ctext x='32' y='41' font-size='30' text-anchor='middle' fill='%23f7f4ec' font-family='Arial'%3EE%3C/text%3E%3C/svg%3E"
     />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=Fraunces:opsz,wght@9..144,600;9..144,700&family=IBM+Plex+Mono:wght@400;500&display=swap"
-      rel="stylesheet"
-    />
     <style>
       :root {
         --paper: #f7f4ec;
@@ -38,7 +32,7 @@
       }
 
       body {
-        font-family: "DM Sans", sans-serif;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         color: var(--ink);
       }
 
@@ -56,7 +50,7 @@
 
       .hero h1 {
         margin: 0;
-        font-family: "Fraunces", serif;
+        font-family: Georgia, "Times New Roman", serif;
         font-size: clamp(2rem, 3vw, 2.8rem);
         line-height: 1.1;
       }
@@ -119,7 +113,7 @@
         border-radius: 12px;
         padding: 0.72rem 0.78rem;
         font-size: 0.98rem;
-        font-family: "DM Sans", sans-serif;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         color: var(--ink);
         background: #fffefb;
       }
@@ -293,7 +287,7 @@
 
       .download-panel h2 {
         margin: 0;
-        font-family: "Fraunces", serif;
+        font-family: Georgia, "Times New Roman", serif;
         font-size: 1.35rem;
       }
 
@@ -351,7 +345,7 @@
       .download-name {
         min-width: 0;
         overflow-wrap: anywhere;
-        font-family: "IBM Plex Mono", monospace;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         font-size: 0.84rem;
       }
 
@@ -369,7 +363,7 @@
         color: #dde8ff;
         border-radius: 12px;
         overflow: auto;
-        font-family: "IBM Plex Mono", monospace;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         font-size: 0.87rem;
       }
 
@@ -534,7 +528,7 @@
       .brand-name {
         margin: 0;
         color: #ffffff;
-        font-family: "DM Sans", sans-serif;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         font-size: clamp(1.15rem, 2.4vw, 1.45rem);
         font-weight: 700;
         letter-spacing: -0.025em;
@@ -1056,7 +1050,8 @@
           <p class="hint">
             Leave query empty to match all files. Otherwise use field/operator/value expressions joined by
             <code>&amp;</code>. One asynchronous EAS REST job returns every matching file link, with no row limit.
-            Maximum Number of Files only trims the list afterwards.
+            Large matches can take longer because EAS prepares the full result before the page can list files. Add an indexed
+            condition to narrow it. Maximum Number of Files only trims the list afterwards.
           </p>
 
           <div class="actions">
@@ -1168,7 +1163,7 @@
       </div>
     </footer>
 
-    <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"></script>
     <script async defer src="https://buttons.github.io/buttons.js"></script>
     <script src="./data-product-options.js"></script>
     <script>
@@ -1184,6 +1179,7 @@
       const FIELD_CATALOGUE_URL = "./fields/";
       const POLL_INTERVAL_MS = 2000;
       const MAX_POLL_INTERVAL_MS = 15000;
+      const MAX_TRANSIENT_READ_RETRIES = 3;
       const JOB_TIMEOUT_MS = 30 * 60 * 1000;
       const RESULT_PAGE_SIZE = 500;
       const BROWSER_ZIP_FILE_LIMIT = 25;
@@ -1258,6 +1254,7 @@
       let builderFields = [];
       let builderRequestId = 0;
       const fieldCache = new Map();
+      let fieldCatalogueIndexPromise = null;
 
       function applyTheme(theme) {
         const normalizedTheme = theme === "light" ? "light" : "dark";
@@ -2188,6 +2185,41 @@
         return fetchViaProxy(url, authHeaderValue, "text", signal);
       }
 
+      function isTransientReadError(error) {
+        return (
+          error instanceof TypeError ||
+          (error instanceof ProxyRequestError &&
+            (error.status === 408 || error.status === 429 || (error.status >= 500 && error.status <= 599)))
+        );
+      }
+
+      async function fetchTextWithTransientRetry(url, authHeaderValue, signal, label) {
+        let retries = 0;
+        while (true) {
+          try {
+            return await fetchText(url, authHeaderValue, signal);
+          } catch (error) {
+            if (!isTransientReadError(error) || retries >= MAX_TRANSIENT_READ_RETRIES) {
+              throw error;
+            }
+
+            retries += 1;
+            const retryDelayMs = Math.min(POLL_INTERVAL_MS * 2 ** (retries - 1), MAX_POLL_INTERVAL_MS);
+            console.warn("Transient EAS read failed; retrying the same URL", {
+              label,
+              status: error.status || null,
+              retries,
+              maxRetries: MAX_TRANSIENT_READ_RETRIES,
+              retryDelayMs,
+            });
+            updateStatus(
+              `${label}: temporary request failure; retry ${retries}/${MAX_TRANSIENT_READ_RETRIES} in ${Math.ceil(retryDelayMs / 1000)}s`
+            );
+            await delay(retryDelayMs, signal);
+          }
+        }
+      }
+
       async function fetchBlob(url, authHeaderValue, signal) {
         return fetchViaProxy(url, authHeaderValue, "blob", signal);
       }
@@ -2221,7 +2253,12 @@
           await delay(pollIntervalMs, signal);
           pollIntervalMs = Math.min(pollIntervalMs * 1.5, MAX_POLL_INTERVAL_MS);
 
-          const pollText = await fetchText(jobUrl, authHeaderValue, signal);
+          const pollText = await fetchTextWithTransientRetry(
+            jobUrl,
+            authHeaderValue,
+            signal,
+            `${statusPrefix}: poll ${attempts}`
+          );
           const pollPayload = parseResponsePayload(pollText);
           const status = pollPayload.status || "UNKNOWN";
 
@@ -2299,6 +2336,49 @@
         URL.revokeObjectURL(objectUrl);
       }
 
+      function createZipBuilder() {
+        if (typeof fflate === "undefined") {
+          throw new Error("ZIP library is not available. Cannot package files.");
+        }
+
+        const outputChunks = [];
+        const zip = new fflate.Zip((error, chunk) => {
+          if (error) {
+            throw error;
+          }
+          outputChunks.push(chunk);
+        });
+
+        return {
+          async addBlob(fileName, blob) {
+            const entry = new fflate.ZipPassThrough(fileName);
+            zip.add(entry);
+            const reader = blob.stream().getReader();
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) {
+                  entry.push(new Uint8Array(0), true);
+                  break;
+                }
+                entry.push(value);
+              }
+            } finally {
+              reader.releaseLock();
+            }
+          },
+          addText(fileName, value) {
+            const entry = new fflate.ZipPassThrough(fileName);
+            zip.add(entry);
+            entry.push(new TextEncoder().encode(value), true);
+          },
+          finish() {
+            zip.end();
+            return new Blob(outputChunks, { type: "application/zip" });
+          },
+        };
+      }
+
       function sanitizeName(name, fallbackName) {
         const normalized = (name || fallbackName).replace(/[^a-zA-Z0-9._-]/g, "_");
         return normalized || fallbackName;
@@ -2353,11 +2433,7 @@
         submitBtn.disabled = true;
 
         try {
-          if (typeof JSZip === "undefined") {
-            throw new Error("JSZip is not available. Cannot package selected files.");
-          }
-
-          const zip = new JSZip();
+          const zip = createZipBuilder();
           const usedNames = new Set();
           let downloadedCount = 0;
 
@@ -2365,7 +2441,7 @@
             downloadedCount += 1;
             updateStatus(`Downloading file ${downloadedCount}/${selectedFiles.length}...`);
             const fileBlob = await fetchBlob(file.url, querySession.auth);
-            zip.file(makeUniqueZipEntryName(file.fileName, downloadedCount - 1, usedNames), fileBlob);
+            await zip.addBlob(makeUniqueZipEntryName(file.fileName, downloadedCount - 1, usedNames), fileBlob);
           }
 
           const safeDataProduct = querySession.dataProduct.replace(/[^a-zA-Z0-9._-]/g, "_") || "metadata";
@@ -2373,10 +2449,7 @@
           const outputName = `${safeDataProduct}-${timestamp}-files.zip`;
 
           updateStatus(`Packaging ${selectedFiles.length} selected file${selectedFiles.length === 1 ? "" : "s"}...`);
-          const zipBlob = await zip.generateAsync({
-            type: "blob",
-            compression: "STORE",
-          });
+          const zipBlob = zip.finish();
           downloadBlob(zipBlob, outputName);
           updateStatus(`Done. Downloaded ${outputName}.`);
         } catch (error) {
@@ -2422,24 +2495,22 @@
         submitBtn.disabled = true;
 
         try {
-          if (typeof JSZip === "undefined") {
-            throw new Error("JSZip is not available. Cannot package selected XML files.");
-          }
-
           updateStatus("Requesting matching XML from EAS (one REST job)...");
           const xmlResultUrl = await runAsyncEasRequest(
             buildMetadataRequestUrl(querySession.dataProduct, querySession.query, querySession.project),
             querySession.auth,
             "XML job"
           );
-          const products = parseProductDocuments(await fetchText(xmlResultUrl, querySession.auth));
+          const products = parseProductDocuments(
+            await fetchTextWithTransientRetry(xmlResultUrl, querySession.auth, undefined, "XML result")
+          );
           querySession.jobCount += 1;
           queryJobCount.textContent = String(querySession.jobCount);
-          const zip = new JSZip();
+          const zip = createZipBuilder();
           const usedNames = new Set();
           products.forEach((product, index) => {
             const xmlName = `${product.productId || `product-${index + 1}`}.xml`;
-            zip.file(
+            zip.addText(
               makeUniqueZipEntryName(xmlName, index, usedNames),
               `<?xml version="1.0" encoding="UTF-8"?>\n${product.xml}`
             );
@@ -2450,10 +2521,7 @@
           const outputName = `${safeDataProduct}-${timestamp}-xml.zip`;
 
           updateStatus(`Packaging ${products.length} matching XML file${products.length === 1 ? "" : "s"}...`);
-          const zipBlob = await zip.generateAsync({
-            type: "blob",
-            compression: "STORE",
-          });
+          const zipBlob = zip.finish();
           downloadBlob(zipBlob, outputName);
           updateStatus(`Done. Downloaded ${outputName}.`);
         } catch (error) {
@@ -2477,22 +2545,46 @@
         return `'${String(value).replace(/'/g, `'"'"'`)}'`;
       }
 
+      async function loadFieldCatalogueIndex() {
+        if (!fieldCatalogueIndexPromise) {
+          fieldCatalogueIndexPromise = fetch(`${FIELD_CATALOGUE_URL}index.json`)
+            .then((response) => (response.ok ? response.json() : null))
+            .then((payload) => new Set(Array.isArray(payload?.products) ? payload.products : []))
+            .catch(() => new Set());
+        }
+        return fieldCatalogueIndexPromise;
+      }
+
       async function loadFieldCatalogue(dataProduct) {
         if (fieldCache.has(dataProduct)) {
           return fieldCache.get(dataProduct);
         }
-        for (const name of [dataProduct, "_header"]) {
+
+        const availableProducts = await loadFieldCatalogueIndex();
+        if (availableProducts.has(dataProduct)) {
           try {
-            const response = await fetch(`${FIELD_CATALOGUE_URL}${encodeURIComponent(name)}.json`);
+            const response = await fetch(`${FIELD_CATALOGUE_URL}${encodeURIComponent(dataProduct)}.json`);
             if (response.ok) {
               const payload = await response.json();
-              const catalogue = { fields: payload.fields || [], headerOnly: name === "_header" };
+              const catalogue = { fields: payload.fields || [], headerOnly: false };
               fieldCache.set(dataProduct, catalogue);
               return catalogue;
             }
           } catch (_networkError) {
-            // Fall through to the next candidate file.
+            // Fall through to common Header fields.
           }
+        }
+
+        try {
+          const response = await fetch(`${FIELD_CATALOGUE_URL}header.json`);
+          if (response.ok) {
+            const payload = await response.json();
+            const catalogue = { fields: payload.fields || [], headerOnly: true };
+            fieldCache.set(dataProduct, catalogue);
+            return catalogue;
+          }
+        } catch (_networkError) {
+          // The query builder stays empty if neither local catalogue is available.
         }
         return null;
       }
@@ -2780,13 +2872,23 @@
               queryAbortController.signal
             );
             jobCount += 1;
-            const listingText = await fetchText(listingResultUrl, auth, queryAbortController.signal);
+            const listingText = await fetchTextWithTransientRetry(
+              listingResultUrl,
+              auth,
+              queryAbortController.signal,
+              "File listing result"
+            );
             if (/^\s*[<{]/.test(listingText)) {
               throw new Error("EAS returned XML or job status instead of a file listing.");
             }
             files = extractDownloadableFiles(listingText);
           } catch (listingError) {
-            if (isAbortError(listingError) || listingError.status === 401 || listingError.status === 403) {
+            if (
+              isAbortError(listingError) ||
+              listingError.status === 401 ||
+              listingError.status === 403 ||
+              isTransientReadError(listingError)
+            ) {
               throw listingError;
             }
             console.warn("File listing job failed; retrying with full product metadata", listingError);
@@ -2798,7 +2900,12 @@
               queryAbortController.signal
             );
             jobCount += 1;
-            const metadataText = await fetchText(metadataResultUrl, auth, queryAbortController.signal);
+            const metadataText = await fetchTextWithTransientRetry(
+              metadataResultUrl,
+              auth,
+              queryAbortController.signal,
+              "Metadata result"
+            );
             files = filesFromProducts(parseProductDocuments(metadataText));
           }
 

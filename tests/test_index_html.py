@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import re
 import unittest
@@ -5,6 +6,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INDEX_HTML = (ROOT / "index.html").read_text()
+FIELD_CATALOGUE_GENERATOR = (ROOT / "tools" / "build_field_catalogue.py").read_text()
+FIELD_CATALOGUE_INDEX = json.loads((ROOT / "fields" / "index.json").read_text())
 
 
 class QueryAndDownloadUiTest(unittest.TestCase):
@@ -91,13 +94,23 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         for element_id in ("queryBuilder", "builderFilter", "builderField", "builderOperator", "builderValue", "builderAddBtn"):
             self.assertIn(f'id="{element_id}"', INDEX_HTML)
         self.assertIn('const FIELD_CATALOGUE_URL = "./fields/";', INDEX_HTML)
+        self.assertIn('fetch(`${FIELD_CATALOGUE_URL}index.json`)', INDEX_HTML)
+        self.assertIn("availableProducts.has(dataProduct)", INDEX_HTML)
+        self.assertIn('fetch(`${FIELD_CATALOGUE_URL}header.json`)', INDEX_HTML)
         self.assertIn("async function loadFieldCatalogue(dataProduct)", INDEX_HTML)
-        self.assertIn('for (const name of [dataProduct, "_header"])', INDEX_HTML)
-        self.assertIn('fetch(`${FIELD_CATALOGUE_URL}${encodeURIComponent(name)}.json`)', INDEX_HTML)
+        self.assertTrue((ROOT / "fields" / "header.json").is_file())
+        self.assertTrue((ROOT / "fields" / "index.json").is_file())
         self.assertIn("async function refreshQueryBuilder()", INDEX_HTML)
         self.assertIn("function renderBuilderFields()", INDEX_HTML)
         self.assertIn("function addBuilderCondition()", INDEX_HTML)
         self.assertIn("queryInput.value = existing ? `${existing}&${condition}` : condition;", INDEX_HTML)
+
+    def test_field_catalogue_generator_uses_jekyll_safe_fallback_name(self):
+        self.assertIn('(out_dir / "header.json").write_text(', FIELD_CATALOGUE_GENERATOR)
+        self.assertIn('(out_dir / "index.json").write_text(', FIELD_CATALOGUE_GENERATOR)
+        self.assertNotIn('"_header.json"', FIELD_CATALOGUE_GENERATOR)
+        self.assertIn("DpdVisCalibratedQuadFrame", FIELD_CATALOGUE_INDEX["products"])
+        self.assertNotIn("DpdCTICalibrationResults", FIELD_CATALOGUE_INDEX["products"])
 
     def test_query_builder_supports_operators_and_like_wildcards(self):
         self.assertIn('const OPERATOR_SUFFIXES = { "=": "", "!=": "!", ">=": ".ge", ">": ".gt", "<=": ".le", "<": ".lt" };', INDEX_HTML)
@@ -153,6 +166,20 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn("Math.min(pollIntervalMs * 1.5, MAX_POLL_INTERVAL_MS)", INDEX_HTML)
         self.assertIn("Date.now() - startedAt < JOB_TIMEOUT_MS", INDEX_HTML)
 
+    def test_transient_proxy_errors_retry_same_get_without_metadata_fallback(self):
+        self.assertIn("const MAX_TRANSIENT_READ_RETRIES = 3;", INDEX_HTML)
+        self.assertIn("async function fetchTextWithTransientRetry(url, authHeaderValue, signal, label)", INDEX_HTML)
+        query_flow = INDEX_HTML.split('form.addEventListener("submit"', 1)[1]
+        self.assertIn("isTransientReadError(listingError)", query_flow)
+        self.assertIn("const pollText = await fetchTextWithTransientRetry(", INDEX_HTML)
+
+    def test_browser_zip_does_not_require_unsafe_eval_or_external_stylesheet(self):
+        self.assertIn('src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"', INDEX_HTML)
+        self.assertIn("new fflate.ZipPassThrough(fileName)", INDEX_HTML)
+        self.assertNotIn("JSZip", INDEX_HTML)
+        self.assertNotIn("fonts.googleapis.com", INDEX_HTML)
+        self.assertNotIn('rel="stylesheet"', INDEX_HTML)
+
     def test_query_panel_reports_products_files_project_and_job_count(self):
         for element_id in ("queryReturnedRows", "queryDownloadableFiles", "queryProject", "queryJobCount"):
             self.assertIn(f'id="{element_id}"', INDEX_HTML)
@@ -203,7 +230,7 @@ class QueryAndDownloadUiTest(unittest.TestCase):
         self.assertIn("querySession.productCount > BROWSER_XML_PRODUCT_LIMIT", INDEX_HTML)
         self.assertIn('"Requesting matching XML from EAS (one REST job)..."', INDEX_HTML)
         self.assertIn("buildMetadataRequestUrl(querySession.dataProduct, querySession.query, querySession.project)", INDEX_HTML)
-        self.assertIn("parseProductDocuments(await fetchText(xmlResultUrl, querySession.auth))", INDEX_HTML)
+        self.assertIn('fetchTextWithTransientRetry(xmlResultUrl, querySession.auth, undefined, "XML result")', INDEX_HTML)
         self.assertNotIn("buildObjectXmlExportUrl", INDEX_HTML)
         self.assertNotIn("for (const [index, product] of matchingProducts.entries())", INDEX_HTML)
 

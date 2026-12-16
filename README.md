@@ -18,7 +18,8 @@ filter only on fields it indexes.
 Run Query submits an asynchronous EAS REST job. It first requests product IDs and data file names in CSV. If that listing
 fails for a reason other than authentication or cancellation, the page retries with one full metadata XML job. REST
 queries have no DbView 10,000-row limit. **Maximum Number of Files** optionally trims results in the browser after EAS
-returns them; blank means no limit. Results show 500 files at a time, with a button to reveal more.
+returns them; blank means no limit. Large matches can take longer while EAS prepares the complete result; add an indexed
+condition to narrow the query. Results show 500 files at a time, with a button to reveal more.
 
 The page displays direct DSS links. Browser ZIP downloads support up to 25 selected data files or 2,000 matching XML
 products because ZIP creation uses browser memory. For larger downloads, use the generated Python script. XML requests
@@ -73,8 +74,9 @@ CLI options:
 
 ## Query field catalogue
 
-`fields/<DataProduct>.json` contains queryable field paths and documentation from the public Euclid Data Model 10.0.2
-schema. Products without a matching schema use `fields/_header.json`. To regenerate the catalogue:
+`fields/index.json` lists products with generated schemas. The query builder loads `fields/<DataProduct>.json` only when
+listed there, so products without a schema use `fields/header.json` without a failed product-schema request. To regenerate
+the catalogue:
 
 ```bash
 python3 tools/build_field_catalogue.py

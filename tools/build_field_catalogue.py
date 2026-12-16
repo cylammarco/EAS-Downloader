@@ -103,11 +103,15 @@ def main():
         (out_dir / f"{product}.json").write_text(json.dumps(payload, separators=(",", ":")) + "\n")
         written.append((product, len(payload["fields"])))
 
+    (out_dir / "index.json").write_text(
+        json.dumps({"products": [name for name, _ in written]}, separators=(",", ":")) + "\n"
+    )
+
     # Header fields common to nearly every product serve as the fallback list.
     common = next((name for name, _ in written if name == "DpdVisCalibratedQuadFrame"), written[0][0])
     reference = json.loads((out_dir / f"{common}.json").read_text())
     header = [field for field in reference["fields"] if field[0].startswith("Header.")]
-    (out_dir / "_header.json").write_text(
+    (out_dir / "header.json").write_text(
         json.dumps({"product": "", "schema": "", "fields": header}, separators=(",", ":")) + "\n"
     )
 
