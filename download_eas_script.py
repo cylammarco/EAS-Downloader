@@ -24,6 +24,7 @@ import json
 import math
 import os
 import re
+import select
 import socket
 import ssl
 import sys
@@ -196,6 +197,22 @@ class EasSession(object):
         self._host = None
 
     def _connect(self, netloc):
+        # Match urllib3's pooled-connection check: a readable idle socket means
+        # the peer closed it (or sent an unexpected byte). Reopen it before
+        # sending the next request, so stale keep-alive sockets do not cost a
+        # failed download attempt and backoff delay.
+        if self._connection is not None and self._host == netloc:
+            sock = self._connection.sock
+            dropped = sock is None
+            if not dropped:
+                try:
+                    readable, _, _ = select.select([sock], [], [], 0)
+                    dropped = bool(readable)
+                except (OSError, ValueError):
+                    # An unusable descriptor cannot safely carry another request.
+                    dropped = True
+            if dropped:
+                self.close()
         if self._connection is None or self._host != netloc:
             self.close()
             if self._use_tls:
@@ -616,7 +633,7 @@ def download_files(session, entries, directory, dssget=False, log=print, sleep=N
             except EasAuthError:
                 raise
             except EasError as error:
-                log("  attempt %d/%d failed: %s" % (attempt, MAX_ATTEMPTS, error))
+                log("[%d/%d] attempt %d/%d failed: %s" % (index, total, attempt, MAX_ATTEMPTS, error))
                 if attempt < MAX_ATTEMPTS:
                     sleep(RETRY_DELAY * attempt)
         counts[status] += 1
