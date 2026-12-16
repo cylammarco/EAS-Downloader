@@ -86,9 +86,8 @@ EAS processing time still applies when you run it.
 After **Run Query**, use **Save Script** in the **Selected-file download script** panel to reuse the results.
 It can generate Python or shell commands for Data, XML, or Both. Data files start selected. The Python script
 embeds the selected DSS links and available MD5 checksums, so even a complete data selection skips any repeat
-search. Above 500 links the page compresses the list with gzip if the ZIP library is available. The script
-decodes it using Python's standard library. XML downloads always cover all matching products, including when
-you choose **Both**.
+search. All selected DSS links appear as a readable Python list in the saved script. XML downloads always
+cover all matching products, including when you choose **Both**.
 
 ### Reuse a saved file list
 

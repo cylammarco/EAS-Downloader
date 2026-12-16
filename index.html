@@ -2262,17 +2262,7 @@
         };
         if (commandFormat === "python" && commandDownloadMode !== "xml") {
           // Reuse the completed listing. A release-wide REST search can take many minutes.
-          if (selectedFiles.length > RESULT_PAGE_SIZE && window.fflate?.gzipSync && scriptSource.includes("files_gzip")) {
-            const urls = selectedFiles.map((file) => file.url).join("\n");
-            const bytes = fflate.gzipSync(new TextEncoder().encode(urls), { level: 1, mtime: 0 });
-            let binary = "";
-            for (let i = 0; i < bytes.length; i += 32768) {
-              binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
-            }
-            job.files_gzip = btoa(binary);
-          } else {
-            job.files = selectedFiles.map((file) => file.url);
-          }
+          job.files = selectedFiles.map((file) => file.url);
           const checksums = selectedFiles.filter((file) => file.md5);
           if (checksums.length) {
             job.checksums = Object.fromEntries(checksums.map((file) => [file.url, file.md5]));
@@ -2328,7 +2318,6 @@
       }
 
       function previewScript(script) {
-        script = script.replace(/"files_gzip": "[A-Za-z0-9+/=]+"/, '"files_gzip": "...compressed DSS links omitted from preview..."');
         const lines = script.split("\n");
         if (lines.length <= MAX_PREVIEW_LINES) {
           return script;

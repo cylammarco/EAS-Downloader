@@ -2,7 +2,6 @@
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const { gzipSync, gunzipSync } = require("node:zlib");
 const { spawnSync } = require("node:child_process");
 const path = require("node:path");
 const { chromium } = require("playwright-core");
@@ -354,25 +353,17 @@ test("unlimited query accepts CSV directly from a poll, with no row cap", async 
   assert.equal(requests.length, 2);
 });
 
-test("a compressed full listing keeps all URLs without another search", async t => {
+test("a Python full listing keeps every URL readable without another search", async t => {
   const { page, requests } = await openPage(t, () => ({ body: listing(ids) }), "");
   const expected = ids.map(id => "https://euclidsoc.esac.esa.int/" + id + ".fits").join("\n");
-  const compressed = [...gzipSync(expected)];
-  await page.evaluate(({ expected, compressed }) => {
-    window.fflate = { gzipSync(bytes) {
-      if (new TextDecoder().decode(bytes) !== expected) throw new Error("unexpected URL list");
-      return new Uint8Array(compressed);
-    } };
-  }, { expected, compressed });
   await submit(page);
   const script = await page.evaluate(() => copyableScript);
-  const packed = script.match(/"files_gzip": "([^"]+)"/)[1];
-  assert.equal(gunzipSync(Buffer.from(packed, "base64")).toString(), expected);
-  assert.ok(!(await page.innerText("#commandOutput")).includes(packed));
+  assert.equal(JSON.parse(script.match(/EMBEDDED_JOB = (\{[\s\S]*?\n\})/)[1]).files.join("\n"), expected);
+  assert.match(await page.innerText("#commandOutput"), /Use Copy Script or Save Script for the complete script/);
   assert.equal(requests.length, 1);
 });
 
-test("an offline Shell export of 127,712 files can be read by Python without another login or search", async t => {
+test("offline Shell and Python exports each retain all 127,712 URLs without another search", async t => {
   const products = Array.from({ length: 127712 }, (_, i) => "vis-" + i);
   const { page, requests } = await openPage(t, () => ({ body: listing(products) }), "");
   page.setDefaultTimeout(15000);
@@ -393,6 +384,26 @@ test("an offline Shell export of 127,712 files can be read by Python without ano
   const urls = check.stdout.trimEnd().split("\n");
   assert.equal(urls.length, products.length);
   assert.ok(urls.every((url, i) => url === "https://euclidsoc.esac.esa.int/" + products[i] + ".fits"));
+  await page.click("#commandFormatPythonBtn");
+  const [pythonDownload] = await Promise.all([page.waitForEvent("download"), page.click("#saveScriptBtn")]);
+  assert.equal(pythonDownload.suggestedFilename(), "eas_download.py");
+  const pythonPath = await pythonDownload.path();
+  const pythonScript = fs.readFileSync(pythonPath, "utf8");
+  assert.match(pythonScript, /"files": \[\s+"https:\/\/euclidsoc\.esac\.esa\.int\/vis-0\.fits"/);
+  assert.match(pythonScript, /"https:\/\/euclidsoc\.esac\.esa\.int\/vis-127711\.fits"/);
+  assert.doesNotMatch(pythonScript, /dummy-browser-password|\/REST\?/);
+  const embeddedJob = JSON.parse(pythonScript.match(/EMBEDDED_JOB = (\{[\s\S]*?\n\})/)[1]);
+  assert.ok(Array.isArray(embeddedJob.files));
+  assert.equal(embeddedJob.files.length, products.length);
+  assert.equal("files_gzip" in embeddedJob, false);
+  const pythonCheck = spawnSync("python3", [pythonPath, "--list_only"], {
+    encoding: "utf8", env: { PATH: process.env.PATH }, timeout: 25000, maxBuffer: 32 * 1024 * 1024,
+  });
+  assert.equal(pythonCheck.status, 0, pythonCheck.stderr);
+  const pythonUrls = pythonCheck.stdout.trimEnd().split("\n");
+  assert.equal(pythonUrls.length, products.length);
+  assert.ok(pythonUrls.every((url, i) => url === "https://euclidsoc.esac.esa.int/" + products[i] + ".fits"));
+  assert.equal(requests.length, 1);
 });
 
 test("the largest preview fits one metadata request, larger limits keep one bulk request", async t => {
