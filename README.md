@@ -92,7 +92,9 @@ filename stem in **Filename**; **Save Script** adds `.py` or `.sh` for the selec
 cover all matching products, including when you choose **Both**. When the completed browser query returned full XML,
 both script formats reuse its EAS result URL instead of submitting and polling another metadata job. EAS may expire
 that result URL; in that case the Python helper submits one fresh metadata job. Queries that returned only a CSV file
-listing have no XML result URL to reuse, so XML requires a metadata job.
+listing have no XML result URL to reuse, so XML requires a metadata job. Saved scripts place outputs in
+`<filename-stem>/eas-xml` and `<filename-stem>/eas-data` under the working directory. The query script is named
+`eas_query.py` and uses `eas_query/` as its output root.
 
 ### Reuse a saved file list
 
@@ -149,7 +151,9 @@ CLI options:
 
 - `--project`: EAS project; default `EUCLID`.
 - `--download`: `xml`, `data`, or `both`; default `xml`.
-- `--xml_output_dir`, `--data_output_dir`: output directories; defaults `eas-xml` and `eas-data`.
+- `--output_root`: parent directory for generated XML and data folders; standalone default is the current directory.
+- `--xml_output_dir`, `--data_output_dir`: override XML/data output directories. Defaults use `--output_root` when set,
+  otherwise `eas-xml` and `eas-data` in the current directory.
 - `--max_files`: maximum number of data files; default no limit.
 - `--lookup` selects `auto` (default), `links` or `table` for a data search.
 - `--from_list PATH` reads a plain text export containing one HTTPS DSS link per line.

@@ -1214,7 +1214,8 @@
             credentials are embedded in the generated command. The saved script uses the filename above. Generated Python
             and shell scripts reuse a completed XML result URL when available; if EAS has expired it, the Python helper
             submits a new metadata job. The helper is <a href="./download_eas_script.py" download>download_eas_script.py</a>
-            with your query filled in.
+            with your query filled in. Both formats create `<filename-stem>/eas-xml` and `<filename-stem>/eas-data`
+            under the current working directory.
           </p>
         </div>
 
@@ -2242,7 +2243,7 @@
         const pythonSelected = commandFormat === "python";
         const extension = pythonSelected ? ".py" : ".sh";
         scriptFilenameExtension.textContent = extension;
-        scriptFilenameHint.textContent = `Save Script uses ${extension}.`;
+        scriptFilenameHint.textContent = `Save Script uses ${extension} and writes output under ${downloadFolderName()}/.`;
         const disabled = !querySession || downloadInProgress || queryInProgress;
         commandFormatPythonBtn.classList.toggle("is-active", pythonSelected);
         commandFormatPythonBtn.setAttribute("aria-pressed", String(pythonSelected));
@@ -2301,6 +2302,14 @@
         return lines.join("\n");
       }
 
+      function downloadFolderName() {
+        try {
+          return buildDownloadScriptFilename(scriptFilenameInput.value, commandFormat).replace(/\.(?:py|sh)$/i, "");
+        } catch {
+          return "eas_download";
+        }
+      }
+
       function buildScriptJob(selectedFiles) {
         const job = querySession.imported ? { download: "data" } : {
           data_product: querySession.dataProduct,
@@ -2308,6 +2317,7 @@
           project: querySession.project,
           download: commandDownloadMode,
         };
+        job.output_root = downloadFolderName();
         if (commandFormat === "python" && commandDownloadMode !== "xml") {
           // Reuse the completed listing. A release-wide REST search can take many minutes.
           job.files = selectedFiles.map((file) => file.url);
@@ -2348,6 +2358,8 @@
       }
 
       function buildShellDownloadCommand(job, selectedFiles) {
+        const dataOutputDir = `${job.output_root}/eas-data`;
+        const xmlOutputDir = `${job.output_root}/eas-xml`;
         const lines = [
           ...buildQueryComments(job).split("\n"),
           "# Set EAS_USERNAME; curl prompts for your password.",
@@ -2357,7 +2369,7 @@
           lines.push(
             "# One curl run reuses a single connection for the whole list.",
             "(",
-            "mkdir -p eas-data && cd eas-data &&",
+            `mkdir -p ${shellQuote(dataOutputDir)} && cd ${shellQuote(dataOutputDir)} &&`,
             'curl --fail-early --fail --location --retry 3 --user "$EAS_USERNAME" --config - <<\'EOF\'',
             "remote-name-all",
           );
@@ -2376,6 +2388,7 @@
             `--data_product ${shellQuote(job.data_product)}`,
             `--query ${shellQuote(job.query)}`,
             `--project ${shellQuote(job.project)}`,
+            `--xml_output_dir ${shellQuote(xmlOutputDir)}`,
             "--download xml",
           ];
           if (job.xml_result_url) {
@@ -2457,6 +2470,7 @@
             query: queryInput.value.trim(),
             project: projectInput.value,
             download: "data",
+            output_root: "eas_query",
             max_files: parseMaximumFiles(maximumFilesInput.value),
             lookup: lookupModeInput.value,
           };
@@ -3404,6 +3418,8 @@
         commandFormat = "python";
         updateSelectedDownloadCommand();
       });
+
+      scriptFilenameInput.addEventListener("input", () => updateSelectedDownloadCommand());
 
       commandFormatShellBtn.addEventListener("click", () => {
         commandFormat = "shell";

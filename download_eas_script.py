@@ -52,7 +52,7 @@ MAX_ATTEMPTS = 3
 RETRY_DELAY = 2.0
 # The web page swaps this line for a JSON-encoded job so the script can run without arguments.
 EMBEDDED_JOB = None
-EMBEDDED_JOB_KEYS = ("data_product", "query", "project", "download", "max_files", "lookup")
+EMBEDDED_JOB_KEYS = ("data_product", "query", "project", "download", "max_files", "lookup", "output_root")
 # Range operators use the suffix form harvester sends (Data.TileIndex.ge=...); != stays literal.
 OPERATOR_SUFFIXES = {"=": "", "!=": "!", ">=": ".ge", ">": ".gt", "<=": ".le", "<": ".lt"}
 
@@ -705,8 +705,9 @@ def build_parser():
     parser.add_argument("--lookup", choices=("auto", "links", "table"), default="auto",
                         help="Data lookup: automatic, filenames only, or product IDs and filenames")
     parser.add_argument("--download", choices=("xml", "data", "both"), help="What to retrieve (default: xml, data with --from_shell)")
-    parser.add_argument("--xml_output_dir", default="eas-xml", help="Directory for XML output (default: eas-xml)")
-    parser.add_argument("--data_output_dir", default="eas-data", help="Directory for DSS data output (default: eas-data)")
+    parser.add_argument("--output_root", help="Parent directory for XML and DSS output folders")
+    parser.add_argument("--xml_output_dir", help="Directory for XML output (default: <output_root>/eas-xml or eas-xml)")
+    parser.add_argument("--data_output_dir", help="Directory for DSS data output (default: <output_root>/eas-data or eas-data)")
     parser.add_argument("--xml_result_url", help="Reuse a completed EAS XML result URL while EAS retains the job")
     parser.add_argument("--max_files", type=int, default=0, help="Stop after this many data files (default: no limit)")
     parser.add_argument("--list_only", action="store_true", help="Print file URLs without downloading. Saved lists work offline.")
@@ -843,6 +844,10 @@ def main(argv=None, files=None, log=print):
         args.download = "data"
     elif args.download is None:
         args.download = "xml"
+    if args.xml_output_dir is None:
+        args.xml_output_dir = os.path.join(args.output_root, "eas-xml") if args.output_root else "eas-xml"
+    if args.data_output_dir is None:
+        args.data_output_dir = os.path.join(args.output_root, "eas-data") if args.output_root else "eas-data"
     if args.list_only and log is print:
         # Keep the output usable as a list of URLs, even when jobs need polling.
         log = lambda message: print(message, file=sys.stderr)
