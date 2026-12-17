@@ -89,7 +89,10 @@ embeds the selected DSS links and available MD5 checksums, so even a complete da
 search. The saved Python script includes one readable `downloads` entry per selected file, with its DSS URL
 and available MD5 checksum. Python and shell scripts include project, data product and query comments. Enter a
 filename stem in **Filename**; **Save Script** adds `.py` or `.sh` for the selected format. XML downloads always
-cover all matching products, including when you choose **Both**.
+cover all matching products, including when you choose **Both**. When the completed browser query returned full XML,
+both script formats reuse its EAS result URL instead of submitting and polling another metadata job. EAS may expire
+that result URL; in that case the Python helper submits one fresh metadata job. Queries that returned only a CSV file
+listing have no XML result URL to reuse, so XML requires a metadata job.
 
 ### Reuse a saved file list
 
@@ -116,7 +119,8 @@ first authorization failure. The number of DSS links can differ from the number 
 
 The Python script is based on [`download_eas_script.py`](download_eas_script.py). It uses Basic authentication, verifies
 TLS by default, resumes partial `.part` files, checks available MD5 checksums, skips existing files, and reuses one
-connection per host while downloading a list. XML and Both use one metadata job for all matching products.
+connection per host while downloading a list. XML and Both reuse a saved completed result URL when available; otherwise
+they use one metadata job for all matching products. EAS result URLs remain available only while EAS retains the job.
 
 Set `EAS_USERNAME` in your environment or provide `--username`. The Python script reads `EAS_PASSWORD` if set and
 otherwise prompts securely. Generated shell commands use curl's interactive password prompt. The CLI has no password

@@ -1211,8 +1211,10 @@
             All data files start selected. The script uses the selected DSS links directly, even for a full release.
             XML always covers all matching products. Set EAS_USERNAME first. The Python
             script prompts for a password unless EAS_PASSWORD is already set; curl prompts for shell downloads. No
-            credentials are embedded in the generated command. The saved script uses the filename above. The Python script
-            is <a href="./download_eas_script.py" download>download_eas_script.py</a> with your query filled in.
+            credentials are embedded in the generated command. The saved script uses the filename above. Generated Python
+            and shell scripts reuse a completed XML result URL when available; if EAS has expired it, the Python helper
+            submits a new metadata job. The helper is <a href="./download_eas_script.py" download>download_eas_script.py</a>
+            with your query filled in.
           </p>
         </div>
 
@@ -2099,6 +2101,7 @@
         let productCount;
         let files;
         let xmlText = null;
+        let xmlResultUrl = null;
         if (strategy === "preview") {
           if (!progress.preview) {
             const idText = await run(
@@ -2124,7 +2127,10 @@
           if (!products.length || products.some(product => !selected.includes(product.productId))) {
             throw new Error("The returned XML did not match the requested product IDs.");
           }
-          if (new Set(products.map(product => product.productId)).size === productCount) xmlText = xml.xmlText;
+          if (new Set(products.map(product => product.productId)).size === productCount) {
+            xmlText = xml.xmlText;
+            xmlResultUrl = progress.job?.resultUrl || null;
+          }
           files = filesFromProducts(products);
         } else {
           let text;
@@ -2153,6 +2159,7 @@
           if (text.products || /^\s*</.test(text)) {
             const products = text.products || parseProductDocuments(text, false);
             xmlText = text.xmlText;
+            xmlResultUrl = progress.job?.resultUrl || null;
             productCount = products.length;
             files = filesFromProducts(products);
           } else {
@@ -2168,6 +2175,7 @@
           allFiles: files,
           previewLimit: strategy === "preview" && productCount > maximumFiles ? maximumFiles : 0,
           xmlText,
+          xmlResultUrl,
           productCount,
           jobCount: progress.jobCount,
           capped,
@@ -2308,6 +2316,9 @@
             job.checksums = Object.fromEntries(checksums.map((file) => [file.url, file.md5]));
           }
         }
+        if (commandDownloadMode !== "data" && querySession.xmlResultUrl) {
+          job.xml_result_url = querySession.xmlResultUrl;
+        }
         return job;
       }
 
@@ -2360,15 +2371,19 @@
           );
         }
         if (commandDownloadMode !== "data") {
+          const xmlArgs = [
+            "python3 download_eas_script.py",
+            `--data_product ${shellQuote(job.data_product)}`,
+            `--query ${shellQuote(job.query)}`,
+            `--project ${shellQuote(job.project)}`,
+            "--download xml",
+          ];
+          if (job.xml_result_url) {
+            xmlArgs.push(`--xml_result_url ${shellQuote(job.xml_result_url)}`);
+          }
           lines.push(
-            "# XML comes from one REST job; download_eas_script.py runs it (save it from this page).",
-            [
-              "python3 download_eas_script.py",
-              `--data_product ${shellQuote(job.data_product)}`,
-              `--query ${shellQuote(job.query)}`,
-              `--project ${shellQuote(job.project)}`,
-              "--download xml",
-            ].join(" ")
+            "# Reuse completed EAS XML result when available; expired results trigger one fresh REST job.",
+            xmlArgs.join(" ")
           );
         }
         return lines.join("\n");

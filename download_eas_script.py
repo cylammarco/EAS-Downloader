@@ -707,6 +707,7 @@ def build_parser():
     parser.add_argument("--download", choices=("xml", "data", "both"), help="What to retrieve (default: xml, data with --from_shell)")
     parser.add_argument("--xml_output_dir", default="eas-xml", help="Directory for XML output (default: eas-xml)")
     parser.add_argument("--data_output_dir", default="eas-data", help="Directory for DSS data output (default: eas-data)")
+    parser.add_argument("--xml_result_url", help="Reuse a completed EAS XML result URL while EAS retains the job")
     parser.add_argument("--max_files", type=int, default=0, help="Stop after this many data files (default: no limit)")
     parser.add_argument("--list_only", action="store_true", help="Print file URLs without downloading. Saved lists work offline.")
     parser.add_argument("--poll_interval", type=float, default=2.0, help="Initial job poll interval in seconds (default: 2)")
@@ -782,6 +783,51 @@ def collect_files(session, args, log):
     return entries, len(products) if product_count is None else product_count
 
 
+def read_saved_xml_result(session, result_url, log=print):
+    """Read completed XML directly; return None if EAS has expired the result."""
+    try:
+        text = session.read_text(result_url)
+    except EasAuthError:
+        raise
+    except EasError as error:
+        detail = str(error).lower()
+        if "http 404" in detail or "http 410" in detail or "no such job_id" in detail or "expired" in detail:
+            log("Saved EAS XML result has expired; a new metadata job is needed.")
+            return None
+        raise
+
+    job = parse_job(text)
+    if job is not None:
+        detail = json.dumps(job).lower()
+        if str(job.get("status", "")).upper() == "ERROR" and (
+            "no such job_id" in detail or "expired" in detail
+        ):
+            log("Saved EAS XML result has expired; a new metadata job is needed.")
+            return None
+        raise EasJobError("Saved EAS XML result URL returned job status %s instead of XML." % job.get("status"))
+    if not text.lstrip().startswith("<"):
+        raise EasJobError("Saved EAS XML result URL did not return product XML.")
+    return split_product_documents(text)
+
+
+def load_xml_documents(session, args, log=print, result_url=None):
+    """Reuse a completed result URL when available, otherwise submit one metadata job."""
+    if result_url:
+        log("Reading XML from saved EAS result URL...")
+        documents = read_saved_xml_result(session, result_url, log)
+        if documents is not None:
+            return documents
+    log("Querying EAS for product metadata (one async job)...")
+    text = run_rest_job(
+        session,
+        build_metadata_url(args.data_product, args.query, args.project),
+        args.poll_interval,
+        timeout=args.job_timeout,
+        log=log,
+    )
+    return split_product_documents(text)
+
+
 def main(argv=None, files=None, log=print):
     """Run the tool. `files` is an optional explicit list of DSS URLs that skips the data lookup."""
     args = build_parser().parse_args(argv)
@@ -809,6 +855,7 @@ def main(argv=None, files=None, log=print):
         checksums = EMBEDDED_JOB.get("checksums", {})
     want_xml = args.download in ("xml", "both") and not args.list_only
     want_data = args.download in ("data", "both")
+    xml_result_url = args.xml_result_url or (EMBEDDED_JOB or {}).get("xml_result_url")
     if not args.data_product and (files is None or want_xml):
         raise SystemExit("--data_product is required.")
     if files is not None:
@@ -823,11 +870,16 @@ def main(argv=None, files=None, log=print):
 
     try:
         if files is None:
-            entries, product_count = collect_files(session, args, log)
-            if product_count is None:
-                log("Found %d distinct data file(s)" % len(entries))
+            if want_xml and not want_data and xml_result_url:
+                documents = load_xml_documents(session, args, log, xml_result_url)
+                save_xml_products(documents, args.xml_output_dir, args.data_product, log)
+                entries, product_count = [], len(documents)
             else:
-                log("Found %d product(s) and %d data file(s)" % (product_count, len(entries)))
+                entries, product_count = collect_files(session, args, log)
+                if product_count is None:
+                    log("Found %d distinct data file(s)" % len(entries))
+                else:
+                    log("Found %d product(s) and %d data file(s)" % (product_count, len(entries)))
             if args.max_files:
                 entries = entries[:args.max_files]
             if args.list_only:
@@ -837,15 +889,7 @@ def main(argv=None, files=None, log=print):
         else:
             entries = [{"url": url, "md5": checksums.get(url)} for url in files]
             if want_xml:
-                documents = split_product_documents(
-                    run_rest_job(
-                        session,
-                        build_metadata_url(args.data_product, args.query, args.project),
-                        args.poll_interval,
-                        timeout=args.job_timeout,
-                        log=log,
-                    )
-                )
+                documents = load_xml_documents(session, args, log, xml_result_url)
                 save_xml_products(documents, args.xml_output_dir, args.data_product, log)
         if not want_data:
             return 0
